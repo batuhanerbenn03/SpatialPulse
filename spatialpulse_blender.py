@@ -53,12 +53,21 @@ def _remove_objects(tag):
             bpy.data.meshes.remove(me)
 
 
+def _node(nt, node_type, idname):
+    """Find a node by .type (locale independent); create it if missing."""
+    return next((n for n in nt.nodes if n.type == node_type), None) or nt.nodes.new(idname)
+
+
+def _bsdf(nt):
+    return _node(nt, 'BSDF_PRINCIPLED', 'ShaderNodeBsdfPrincipled')
+
+
 def _material(name, color, rough=0.8):
     mat = bpy.data.materials.get(name)
     if mat is None:
         mat = bpy.data.materials.new(name)
         mat.use_nodes = True
-        bsdf = mat.node_tree.nodes.get("Principled BSDF")
+        bsdf = _bsdf(mat.node_tree)
         bsdf.inputs["Base Color"].default_value = color
         bsdf.inputs["Roughness"].default_value = rough
         mat.diffuse_color = color
@@ -175,8 +184,9 @@ def _ground_material(has_basemap):
     if mat is None:
         mat = bpy.data.materials.new("SP_Ground")
         mat.use_nodes = True
-        mat.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = (0.62, 0.62, 0.6, 1)
-        mat.node_tree.nodes["Principled BSDF"].inputs["Roughness"].default_value = 1.0
+        g = _bsdf(mat.node_tree)
+        g.inputs["Base Color"].default_value = (0.62, 0.62, 0.6, 1)
+        g.inputs["Roughness"].default_value = 1.0
     nt = mat.node_tree
     tex = nt.nodes.get("SP_Basemap_Tex")
     if has_basemap and os.path.exists(BRIDGE_PNG):
@@ -185,7 +195,7 @@ def _ground_material(has_basemap):
         if tex is None:
             tex = nt.nodes.new("ShaderNodeTexImage")
             tex.name = "SP_Basemap_Tex"
-            nt.links.new(tex.outputs["Color"], nt.nodes["Principled BSDF"].inputs["Base Color"])
+            nt.links.new(tex.outputs["Color"], _bsdf(nt).inputs["Base Color"])
         tex.image = img
     elif tex is not None:
         nt.nodes.remove(tex)
@@ -367,9 +377,7 @@ def _set_floor_lines(mat, on):
     nt = mat.node_tree
     for n in [n for n in nt.nodes if n.name.startswith("SP_FL_")]:
         nt.nodes.remove(n)
-    bsdf = nt.nodes.get("Principled BSDF")
-    if bsdf is None:
-        return
+    bsdf = _bsdf(nt)
     if not on:
         bsdf.inputs["Base Color"].default_value = (0.92, 0.92, 0.9, 1)
         return
@@ -461,10 +469,12 @@ class SP_OT_clay(bpy.types.Operator):
         world = sc.world or bpy.data.worlds.new("SP_Studio")
         sc.world = world
         world.use_nodes = True
-        bg = world.node_tree.nodes.get("Background")
-        if bg is not None:
-            bg.inputs["Color"].default_value = (0.92, 0.92, 0.93, 1)
-            bg.inputs["Strength"].default_value = 1.0
+        bg = _node(world.node_tree, 'BACKGROUND', 'ShaderNodeBackground')
+        bg.inputs["Color"].default_value = (0.92, 0.92, 0.93, 1)
+        bg.inputs["Strength"].default_value = 1.0
+        out = _node(world.node_tree, 'OUTPUT_WORLD', 'ShaderNodeOutputWorld')
+        if not out.inputs["Surface"].is_linked:
+            world.node_tree.links.new(bg.outputs["Background"], out.inputs["Surface"])
         items = [i.identifier for i in sc.render.bl_rna.properties["engine"].enum_items]
         for eng in ("BLENDER_EEVEE", "BLENDER_EEVEE_NEXT"):
             if eng in items:
