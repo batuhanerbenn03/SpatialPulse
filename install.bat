@@ -1,0 +1,9 @@
+@echo off
+cd /d "%~dp0"
+set "DEST=%APPDATA%\QGIS\QGIS3\profiles\default\python\plugins\spatialpulse_qgis"
+if not exist "%DEST%" mkdir "%DEST%"
+xcopy /E /I /Y "spatialpulse_qgis" "%DEST%" >nul
+echo Installed to %DEST%
+echo Restart QGIS and enable "SpatialPulse" in Plugins ^> Manage and Install Plugins.
+echo Blender: Edit ^> Preferences ^> Add-ons ^> Install from Disk ^> spatialpulse_blender.py
+pause

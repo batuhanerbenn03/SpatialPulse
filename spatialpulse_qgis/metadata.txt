@@ -1,0 +1,21 @@
+[general]
+name=SpatialPulse - QGIS to Blender Live Bridge
+qgisMinimumVersion=3.34
+qgisMaximumVersion=3.99
+supportsQt6=True
+version=1.0.0
+author=SpatialPulse Contributors
+email=noreply@users.noreply.github.com
+description=Live bridge that sends QGIS vector layers (buildings, roads, trees, parks) to Blender in true metric scale.
+description[tr]=QGIS vektör katmanlarını (bina, yol, ağaç, park) gerçek metrik ölçekte Blender'a canlı aktaran köprü.
+about=Zero-dependency, open source (GPL-2.0) QGIS to Blender bridge. Metric UTM scale, DEM terrain, satellite basemap, live edit sync, multi-layer anchor. Pair it with spatialpulse_blender.py. / Sıfır bağımlılıklı, açık kaynak QGIS-Blender köprüsü: metrik UTM ölçek, DEM arazi, uydu altlığı, canlı düzenleme senkronu, çoklu katman çapası.
+tracker=https://github.com/batuhanerbenn03/SpatialPulse/issues
+repository=https://github.com/batuhanerbenn03/SpatialPulse
+homepage=https://github.com/batuhanerbenn03/SpatialPulse
+category=Vector
+tags=blender,3d,bridge,gis,buildings,dem,live,turkish
+icon=icon.png
+experimental=False
+deprecated=False
+license=GPL-2.0
+changelog=1.0.0 - Initial release.
