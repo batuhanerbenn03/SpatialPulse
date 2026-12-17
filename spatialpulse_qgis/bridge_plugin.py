@@ -35,7 +35,7 @@ _DEM_TYPES = tuple(getattr(Qgis.DataType, n) for n in ("Int16", "UInt16", "Int32
                    if hasattr(Qgis.DataType, n))
 
 HEIGHT_KEYS = ("yukseklik", "height", "h")
-FLOOR_KEYS = ("kat", "kat_adedi", "floors")
+FLOOR_KEYS = ("kat", "kat_adedi", "floors", "building_levels", "levels")  # OSM building:levels -> building_levels
 GREEN_WORDS = ("park", "yesil", "green")
 
 _TR = str.maketrans({"İ": "I", "ı": "i", "Ş": "S", "ş": "s", "Ğ": "G", "ğ": "g",
@@ -229,7 +229,7 @@ class SpatialPulsePlugin:
     def _live_export(self):
         layer = self._live_layer
         if layer is not None and not sip.isdeleted(layer):
-            self._export(layer, interactive=False)
+            self._export(layer, interactive=False, use_selection=False)
 
     # ------------------------------------------------------------ public API
     def export_active_layer(self):
@@ -276,12 +276,13 @@ class SpatialPulsePlugin:
         return None, None
 
     # ---------------------------------------------------------------- export
-    def _export(self, layer, interactive=True):
+    def _export(self, layer, interactive=True, use_selection=True):
         if layer is None or sip.isdeleted(layer) or not isinstance(layer, QgsVectorLayer):
             if interactive:
                 self._msg("Select a vector layer first.", Qgis.MessageLevel.Warning)
             return False
-        sel = layer.selectedFeatureCount()
+        # Selection filter only for the manual button; live sync always sends the whole layer.
+        sel = layer.selectedFeatureCount() if use_selection else 0
         count = sel if sel else layer.featureCount()
         if sel == 0 and count > MAX_FEATURES_NO_PROMPT:
             if not interactive:
