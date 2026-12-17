@@ -2,14 +2,16 @@
 bl_info = {
     "name": "SpatialPulse - QGIS Live Bridge",
     "author": "SpatialPulse Contributors",
-    "version": (1, 1, 0),
+    "version": (3, 2, 0),
     "blender": (5, 3, 0),
     "location": "3D Viewport > N-Panel > SpatialPulse",
-    "description": "Live QGIS to Blender bridge: buildings, roads, trees, DEM terrain, satellite basemap, sun study",
+    "description": "QGIS to Blender bridge: buildings, roofs, facades, roads, trees, water, DEM terrain, D5 PBR materials, "
+                   "sun study, GLB export",
     "category": "3D View",
 }
 
 import datetime
+import glob
 import json
 import math
 import os
@@ -24,11 +26,50 @@ BRIDGE_JSON = os.path.join(tempfile.gettempdir(), "spatialpulse_bridge.json")
 BRIDGE_PNG = os.path.join(tempfile.gettempdir(), "spatialpulse_basemap.png")
 COLL = "SpatialPulse_Import"
 SUN = "SpatialPulse_Sun"
-TREE_TPL = "_SP_Tree_Template"
-DEFAULT_LAT, DEFAULT_LON = 38.5929, 27.0825  # Menemen / Izmir
+TREE_TPL = "_SP_Tree_Broadleaf"
+CYPRESS_TPL = "_SP_Tree_Cypress"
+LAMP_TPL = "_SP_Street_Lamp"
+TPLS = (TREE_TPL, CYPRESS_TPL, LAMP_TPL)
+DEFAULT_LAT, DEFAULT_LON = 38.4317, 27.1362  # Izmir / Alsancak, DEU Rectorate
+MAX_FACADE_BUILDINGS, MAX_LABELS = 300, 250
+
+# building / road material slots (material_index)
+BLD_MATS = ("D5_Wall_Plaster", "D5_Wall_Brick", "D5_Roof_Tiles", "D5_Roof_Concrete", "D5_Window_Glass",
+            "D5_Window_Frame", "D5_Balcony")
+M_PLASTER, M_BRICK, M_TILES, M_CONC, M_GLASS, M_FRAME, M_BALC = range(7)
+ROAD_MATS = ("D5_Asphalt", "D5_Road_Markings", "D5_Sidewalk", "D5_BikeLane", "D5_Median_Grass")
+ROAD_IDX = {"asphalt": 0, "marking": 1, "crosswalk": 1, "sidewalk": 2, "bike": 3, "median": 4}
+ROOF_MAP = {"gabled": "gabled", "gambrel": "gabled", "mansard": "gabled", "saltbox": "gabled", "hipped": "hipped",
+            "half-hipped": "hipped", "pyramidal": "pyramidal", "dome": "pyramidal", "flat": "flat"}
 
 _state = {"auto": False, "last_ts": 0.0, "last_mtime": 0.0, "importing": False,
-          "lat": DEFAULT_LAT, "lon": DEFAULT_LON}
+          "lat": DEFAULT_LAT, "lon": DEFAULT_LON, "warn": "", "labels": 0}
+
+# ----------------------------------------------------------------- TR | EN
+_T = {
+    "live": ("Canlı Köprü", "Live Bridge"), "import": ("QGIS'ten Al", "Import from QGIS"),
+    "auto": ("Otomatik Senkron", "Auto-Sync (Live Watch)"), "clear": ("Tüm QGIS Katmanlarını Sil", "Clear All QGIS Layers"),
+    "sun": ("Güneş ve Gölge Analizi", "Sun & Shadow Study"), "hour": ("Saat", "Hour"), "minute": ("Dakika", "Minute"),
+    "alt": ("Yükseklik", "Elevation"), "az": ("Yön", "Azimuth"), "summer": ("21 Haz (Yaz)", "21 Jun (Summer)"),
+    "equinox": ("21 Eyl (Ekinoks)", "21 Sep (Equinox)"), "winter": ("21 Ara (Kış)", "21 Dec (Winter)"),
+    "golden": ("Altın Saat", "Golden Hour"), "maket": ("Mimari Maket ve Render", "Architectural Maket & Render"),
+    "floors": ("Kat Çizgileri (3m)", "Toggle Floor Lines (3m)"), "clay": ("Stüdyo Kil Render Kur", "Setup Studio Clay Render"),
+    "d5": ("D5 Studio", "D5 Studio"), "facades": ("Cephe: Pencere + Balkon", "Facades: Windows + Balconies"),
+    "labels": ("Etiketleri Göster", "Show Labels"), "glb": ("D5 Hazır .glb Dışa Aktar", "Export D5 Ready .glb"),
+    "lang": ("Dil", "Language"), "reimport": ("Cephe ayarı için tekrar içe aktarın.", "Re-import to apply facade changes."),
+    "skip": ("Cephe atlandı (>300 bina)", "Facades skipped (>300 buildings)"),
+    "nofile": ("Henüz köprü dosyası yok. Önce QGIS'ten gönderin.", "No bridge file yet. Send a layer from QGIS first."),
+    "impfail": ("İçe aktarma başarısız: %s", "Import failed: %s"),
+    "nothing": ("Dışa aktarılacak bir şey yok. Önce QGIS'ten alın.", "Nothing to export. Import from QGIS first."),
+    "glbfail": ("GLB dışa aktarma başarısız: %s", "GLB export failed: %s"),
+    "glbok": ("GLB kaydedildi (%d nesne): %s", "GLB saved (%d objects): %s"),
+}
+
+
+def tr(key):
+    sc = getattr(bpy.context, "scene", None)
+    en = getattr(sc, "sp_lang", "TR") == "EN"
+    return _T[key][1 if en else 0]
 
 
 # ----------------------------------------------------------------- helpers
@@ -47,10 +88,10 @@ def _collection():
 
 def _remove_objects(tag):
     for ob in [o for o in bpy.data.objects if o.get("sp_layer") == tag]:
-        me = ob.data if ob.type == 'MESH' else None
+        data = ob.data
         bpy.data.objects.remove(ob, do_unlink=True)
-        if me is not None and me.users == 0 and me.name != TREE_TPL:
-            bpy.data.meshes.remove(me)
+        if data is not None and data.users == 0 and data.name not in TPLS:
+            (bpy.data.meshes if isinstance(data, bpy.types.Mesh) else bpy.data.curves).remove(data)
 
 
 def _node(nt, node_type, idname):
@@ -71,6 +112,122 @@ def _material(name, color, rough=0.8):
         bsdf.inputs["Base Color"].default_value = color
         bsdf.inputs["Roughness"].default_value = rough
         mat.diffuse_color = color
+    return mat
+
+
+# ------------------------------------------------------- D5 procedural PBR
+# name: (colour A, colour B, noise scale, roughness, metallic, bump strength)
+_SIMPLE = {
+    "D5_Wall_Plaster": ((0.66, 0.62, 0.54), (0.50, 0.46, 0.39), 25.0, 0.90, 0.0, 0.15),
+    "D5_Balcony": ((0.62, 0.62, 0.60), (0.50, 0.50, 0.48), 40.0, 0.85, 0.0, 0.20),
+    "D5_Roof_Concrete": ((0.55, 0.55, 0.56), (0.42, 0.42, 0.44), 30.0, 0.90, 0.0, 0.25),
+    "D5_Asphalt": ((0.05, 0.05, 0.055), (0.11, 0.11, 0.12), 60.0, 0.85, 0.0, 0.30),
+    "D5_BikeLane": ((0.55, 0.14, 0.10), (0.45, 0.10, 0.08), 50.0, 0.80, 0.0, 0.10),
+    "D5_Median_Grass": ((0.12, 0.32, 0.08), (0.20, 0.42, 0.12), 80.0, 1.00, 0.0, 0.40),
+    "D5_Window_Frame": ((0.08, 0.08, 0.09), (0.14, 0.14, 0.15), 20.0, 0.40, 0.6, 0.0),
+    "D5_Street_Metal": ((0.12, 0.13, 0.14), (0.20, 0.20, 0.22), 30.0, 0.35, 0.9, 0.05),
+}
+# name: (brick, brick2, mortar, brick width, row height, vertical-wall mapping)
+_BRICK = {
+    "D5_Wall_Brick": ((0.55, 0.25, 0.18), (0.45, 0.20, 0.14), (0.75, 0.72, 0.68), 0.25, 0.09, True),
+    "D5_Roof_Tiles": ((0.58, 0.22, 0.12), (0.46, 0.16, 0.09), (0.20, 0.10, 0.07), 0.30, 0.35, False),
+    "D5_Sidewalk": ((0.58, 0.58, 0.56), (0.50, 0.50, 0.48), (0.30, 0.30, 0.30), 0.60, 0.30, False),
+}
+
+
+def _link(nt, v, sock):
+    if isinstance(v, bpy.types.NodeSocket):
+        nt.links.new(v, sock)
+    else:
+        sock.default_value = v
+
+
+def _mix(nt, fac, a, b):
+    m = nt.nodes.new("ShaderNodeMix")
+    m.data_type = 'RGBA'
+    _link(nt, fac, m.inputs[0])
+    _link(nt, a, m.inputs[6])
+    _link(nt, b, m.inputs[7])
+    return m  # outputs[2] = colour result
+
+
+def _bump(nt, bsdf, height, strength):
+    bn = nt.nodes.new("ShaderNodeBump")
+    bn.inputs["Strength"].default_value = strength
+    nt.links.new(height, bn.inputs["Height"])
+    nt.links.new(bn.outputs["Normal"], bsdf.inputs["Normal"])
+
+
+def _pbr(name):
+    """Procedural D5_* material (created once, found by node type, no image textures)."""
+    mat = bpy.data.materials.get(name)
+    if mat is not None:
+        return mat
+    mat = bpy.data.materials.new(name)
+    mat.use_nodes = True
+    nt = mat.node_tree
+    b = _bsdf(nt)
+    obj = nt.nodes.new("ShaderNodeTexCoord").outputs["Object"]
+    col = (0.5, 0.5, 0.5)
+    if name in _SIMPLE:
+        ca, cb, sc, rough, met, bump = _SIMPLE[name]
+        col = ca
+        noise = nt.nodes.new("ShaderNodeTexNoise")
+        noise.inputs["Scale"].default_value, noise.inputs["Detail"].default_value = sc, 6.0
+        nt.links.new(obj, noise.inputs["Vector"])
+        base = _mix(nt, noise.outputs["Fac"], ca + (1.0,), cb + (1.0,))
+        base.name = "SP_BASE"
+        nt.links.new(base.outputs[2], b.inputs["Base Color"])
+        b.inputs["Roughness"].default_value, b.inputs["Metallic"].default_value = rough, met
+        if bump:
+            _bump(nt, b, noise.outputs["Fac"], bump)
+    elif name in _BRICK:
+        c1, c2, cm, bw, rh, vertical = _BRICK[name]
+        col = c1
+        vec = obj
+        if vertical:  # horizontal run along the wall (x+y), height = z: bricks lie flat on any wall direction
+            sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+            nt.links.new(obj, sep.inputs["Vector"])
+            add = nt.nodes.new("ShaderNodeMath")
+            add.operation = 'ADD'
+            nt.links.new(sep.outputs["X"], add.inputs[0])
+            nt.links.new(sep.outputs["Y"], add.inputs[1])
+            comb = nt.nodes.new("ShaderNodeCombineXYZ")
+            nt.links.new(add.outputs[0], comb.inputs["X"])
+            nt.links.new(sep.outputs["Z"], comb.inputs["Y"])
+            vec = comb.outputs["Vector"]
+        br = nt.nodes.new("ShaderNodeTexBrick")
+        for k, v in (("Color1", c1 + (1.0,)), ("Color2", c2 + (1.0,)), ("Mortar", cm + (1.0,)), ("Scale", 1.0),
+                     ("Mortar Size", 0.012), ("Brick Width", bw), ("Row Height", rh)):
+            br.inputs[k].default_value = v
+        nt.links.new(vec, br.inputs["Vector"])
+        base = _mix(nt, 0.0, br.outputs["Color"], br.outputs["Color"])
+        base.name = "SP_BASE"
+        nt.links.new(base.outputs[2], b.inputs["Base Color"])
+        b.inputs["Roughness"].default_value = 0.85
+        _bump(nt, b, br.outputs["Fac"], 0.3)
+    elif name == "D5_Window_Glass":
+        col = (0.04, 0.07, 0.09)
+        b.inputs["Base Color"].default_value = col + (1.0,)
+        b.inputs["Metallic"].default_value, b.inputs["Roughness"].default_value = 0.2, 0.04
+        b.inputs["IOR"].default_value = 1.52
+        for tn in ("Transmission Weight", "Transmission"):  # 4.x+ name / legacy name
+            if tn in b.inputs:
+                b.inputs[tn].default_value = 0.25
+                break
+    elif name == "D5_Road_Markings":
+        col = (0.90, 0.90, 0.88)
+        b.inputs["Base Color"].default_value = col + (1.0,)
+        b.inputs["Roughness"].default_value = 0.6
+    elif name == "D5_Water":
+        col = (0.02, 0.14, 0.22)
+        b.inputs["Base Color"].default_value = col + (1.0,)
+        b.inputs["Roughness"].default_value, b.inputs["IOR"].default_value = 0.04, 1.33
+        noise = nt.nodes.new("ShaderNodeTexNoise")
+        noise.inputs["Scale"].default_value = 0.6
+        nt.links.new(obj, noise.inputs["Vector"])
+        _bump(nt, b, noise.outputs["Fac"], 0.08)
+    mat.diffuse_color = col + (1.0,)
     return mat
 
 
@@ -96,8 +253,67 @@ def _clean_ring(ring):
     return out
 
 
-def _build_poly(bm_main, rings, z0, total_h, ground_z=None):
-    """Isolated bmesh: triangle_fill -> drop courtyard triangles -> dissolve -> extrude -> into bm_main."""
+def _area(ring):
+    return 0.5 * sum(ring[i][0] * ring[(i + 1) % len(ring)][1] - ring[(i + 1) % len(ring)][0] * ring[i][1]
+                     for i in range(len(ring)))
+
+
+def _norm_rings(rings):
+    """Cleaned rings, outer CCW, holes CW (so (dy,-dx) of every edge points away from the solid)."""
+    out = []
+    for i, r in enumerate((_clean_ring(r) for r in rings)):
+        if len(r) < 3:
+            continue
+        if (_area(r) > 0) != (i == 0):
+            r = r[::-1]
+        out.append(r)
+    return out
+
+
+# -------------------------------------------------------------------- roofs
+def _roof_faces(bm, loop, ztop, shape, rh, mat):
+    """Roof from the top boundary loop (vertex list, any orientation). Ridge placed on the OBB long axis."""
+    pts = [(v.co.x, v.co.y) for v in loop]
+    if _area(pts) < 0:
+        loop, pts = loop[::-1], pts[::-1]
+    n = len(pts)
+    i0 = max(range(n), key=lambda i: math.hypot(pts[(i + 1) % n][0] - pts[i][0], pts[(i + 1) % n][1] - pts[i][1]))
+    ex, ey = pts[(i0 + 1) % n][0] - pts[i0][0], pts[(i0 + 1) % n][1] - pts[i0][1]
+    ln = math.hypot(ex, ey) or 1.0
+    ux, uy = ex / ln, ey / ln
+    us = [x * ux + y * uy for x, y in pts]
+    vs = [-x * uy + y * ux for x, y in pts]
+    umin, umax, vmid = min(us), max(us), (min(vs) + max(vs)) / 2.0
+    hw = (max(vs) - min(vs)) / 2.0
+    cx, cy = sum(p[0] for p in pts) / n, sum(p[1] for p in pts) / n
+    lo, hi = (umin + hw, umax - hw) if shape == "hipped" else (umin, umax)
+    if lo > hi:
+        lo = hi = (umin + umax) / 2.0
+    cache = {}
+
+    def ridge(i):
+        if shape == "pyramidal":
+            x, y = cx, cy
+        else:
+            u = min(max(us[i], lo), hi)
+            x, y = u * ux - vmid * uy, u * uy + vmid * ux
+        key = (round(x, 3), round(y, 3))
+        if key not in cache:
+            cache[key] = bm.verts.new((x, y, ztop + rh))
+        return cache[key]
+
+    for i in range(n):
+        a, b, ra, rb = loop[i], loop[(i + 1) % n], ridge(i), ridge((i + 1) % n)
+        for tri in ((a, b, rb), (a, rb, ra)) if ra is not rb else ((a, b, ra),):
+            try:
+                bm.faces.new(tri).material_index = mat
+            except ValueError:
+                pass
+
+
+def _build_poly(bm_main, rings, z0, total_h, ground_z=None, mat=0, roof=None):
+    """Isolated bmesh: triangle_fill -> drop courtyard triangles -> dissolve -> extrude (+roof) -> into bm_main.
+    roof = (shape, roof_height, roof_material) or None (flat top gets the roof material too)."""
     rings = [r for r in (_clean_ring(r) for r in rings) if len(r) >= 3]
     if not rings:
         return
@@ -140,6 +356,16 @@ def _build_poly(bm_main, rings, z0, total_h, ground_z=None):
         ext = bmesh.ops.extrude_face_region(bm, geom=list(bm.faces))
         up = Vector((0.0, 0.0, total_h))
         bmesh.ops.translate(bm, vec=up, verts=[g for g in ext["geom"] if isinstance(g, bmesh.types.BMVert)])
+        shape, rh, rmat = roof if roof else ("flat", 0.0, mat)
+        ztop = z0 + total_h
+        top = [f for f in bm.faces if all(abs(v.co.z - ztop) < 1e-6 for v in f.verts)] if total_h > 0 else []
+        for f in bm.faces:
+            f.material_index = mat
+        for f in top:
+            f.material_index = rmat
+        if shape != "flat" and rh > 0.2 and len(rings) == 1 and len(top) == 1:
+            _roof_faces(bm, list(top[0].verts), ztop, shape, rh, rmat)
+            bmesh.ops.delete(bm, geom=top, context='FACES_ONLY')
         bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
         rel = bm_main.verts.layers.float.get("sp_rel_z") or bm_main.verts.layers.float.new("sp_rel_z")
         gz = z0 if ground_z is None else ground_z
@@ -150,33 +376,145 @@ def _build_poly(bm_main, rings, z0, total_h, ground_z=None):
             vmap[v] = nv
         for f in bm.faces:
             try:
-                bm_main.faces.new([vmap[v] for v in f.verts])
+                bm_main.faces.new([vmap[v] for v in f.verts]).material_index = f.material_index
             except ValueError:
                 pass
     finally:
         bm.free()
 
 
-def _tree_template():
-    ob = bpy.data.objects.get(TREE_TPL)
+# ------------------------------------------------------------------ facades
+def _seg_dist(px, py, a, b):
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    d2 = dx * dx + dy * dy
+    t = 0.0 if d2 == 0 else max(0.0, min(1.0, ((px - a[0]) * dx + (py - a[1]) * dy) / d2))
+    return math.hypot(px - a[0] - t * dx, py - a[1] - t * dy)
+
+
+def _party_edges(all_rings):
+    """Per building: set of (ring, edge) shared with another building (party walls: no windows/balconies)."""
+    cell, grid = 20.0, {}
+    for fi, rings in enumerate(all_rings):
+        for ring in rings:
+            for ei, a in enumerate(ring):
+                b = ring[(ei + 1) % len(ring)]
+                for cx in range(int((min(a[0], b[0]) - 0.5) // cell), int((max(a[0], b[0]) + 0.5) // cell) + 1):
+                    for cy in range(int((min(a[1], b[1]) - 0.5) // cell), int((max(a[1], b[1]) + 0.5) // cell) + 1):
+                        grid.setdefault((cx, cy), []).append((fi, a, b))
+    out = []
+    for fi, rings in enumerate(all_rings):
+        shared = set()
+        for ri, ring in enumerate(rings):
+            for ei, a in enumerate(ring):
+                b = ring[(ei + 1) % len(ring)]
+                hits = 0
+                for t in (0.2, 0.5, 0.8):
+                    px, py = a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t
+                    if any(fj != fi and _seg_dist(px, py, c, d) < 0.35
+                           for fj, c, d in grid.get((int(px // cell), int(py // cell)), ())):
+                        hits += 1
+                if hits >= 2:
+                    shared.add((ri, ei))
+        out.append(shared)
+    return out
+
+
+def _wquad(bm, cx, cy, ux, uy, nx, ny, w, z, h, off, mat):
+    px, py, hw = cx + nx * off, cy + ny * off, w / 2.0
+    vs = [bm.verts.new((px - ux * hw, py - uy * hw, z)), bm.verts.new((px + ux * hw, py + uy * hw, z)),
+          bm.verts.new((px + ux * hw, py + uy * hw, z + h)), bm.verts.new((px - ux * hw, py - uy * hw, z + h))]
+    try:
+        bm.faces.new(vs).material_index = mat
+    except ValueError:
+        pass
+
+
+def _facade(bm, rings, gz, wall_h, shared):
+    """Windows (0.45 m corner inset, glass over frame) per floor on free edges; 1.2 m balconies on free edges >= 5 m."""
+    nf = max(1, min(12, int(wall_h // 3.0)))
+    for ri, ring in enumerate(rings):
+        for ei, (x0, y0) in enumerate(ring):
+            x1, y1 = ring[(ei + 1) % len(ring)]
+            dx, dy = x1 - x0, y1 - y0
+            L = math.hypot(dx, dy)
+            if L < 1.9 or (ri, ei) in shared:
+                continue
+            ux, uy = dx / L, dy / L
+            nx, ny = uy, -ux  # outward
+            usable = L - 0.9
+            nm = max(1, int(usable // 3.0))
+            ml = usable / nm
+            ww = min(1.5, ml * 0.55)
+            for k in range(nf):
+                zb = gz + k * 3.0 + 0.9
+                if zb + 1.5 > gz + wall_h - 0.1:
+                    break
+                for m in range(nm):
+                    t = 0.45 + (m + 0.5) * ml
+                    cx, cy = x0 + ux * t, y0 + uy * t
+                    _wquad(bm, cx, cy, ux, uy, nx, ny, ww + 0.14, zb - 0.05, 1.5, 0.02, M_FRAME)
+                    _wquad(bm, cx, cy, ux, uy, nx, ny, ww, zb, 1.4, 0.045, M_GLASS)
+            if L >= 5.0:  # discrete ~3 m balconies, ~3 m spacing, never on the ground floor
+                nb, bl = max(1, int((L - 1.0) // 3.0)), min(3.0, L - 2.0)
+                for k in range(1, nf):
+                    for j in range(nb):
+                        t = L * (j + 0.5) / nb
+                        mid = (x0 + ux * t + nx * 0.6, y0 + uy * t + ny * 0.6, gz + k * 3.0 - 0.06)
+                        mtx = (Matrix.Translation(mid) @ Matrix.Rotation(math.atan2(uy, ux), 4, 'Z')
+                               @ Matrix.Diagonal((bl, 1.2, 0.12, 1.0)))
+                        res = bmesh.ops.create_cube(bm, size=1.0, matrix=mtx)
+                        for f in {f for v in res["verts"] for f in v.link_faces}:
+                            f.material_index = M_BALC
+
+
+# --------------------------------------------------------- urban furniture
+def _template(name, build, mats):
+    ob = bpy.data.objects.get(name)
     if ob is not None:
         return ob
     bm = bmesh.new()
-    bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=True, segments=6, radius1=0.25, radius2=0.25,
-                          depth=2.0, matrix=Matrix.Translation((0, 0, 1.0)))
-    trunk = len(bm.faces)
-    bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=True, segments=8, radius1=1.6, radius2=0.0,
-                          depth=5.0, matrix=Matrix.Translation((0, 0, 4.5)))
-    for i, f in enumerate(bm.faces):
-        f.material_index = 0 if i < trunk else 1
-    me = bpy.data.meshes.new(TREE_TPL)
+    build(bm)
+    me = bpy.data.meshes.new(name)
     bm.to_mesh(me)
     bm.free()
-    me.materials.append(_material("SP_TreeTrunk", (0.25, 0.15, 0.08, 1)))
-    me.materials.append(_material("SP_TreeLeaf", (0.12, 0.38, 0.12, 1)))
-    return bpy.data.objects.new(TREE_TPL, me)
+    for m in mats:
+        me.materials.append(m)
+    return bpy.data.objects.new(name, me)
 
 
+def _cone(bm, seg, r1, r2, depth, z, idx):
+    n0 = len(bm.faces)
+    bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=True, segments=seg, radius1=r1, radius2=r2, depth=depth,
+                          matrix=Matrix.Translation((0, 0, z)))
+    for f in list(bm.faces)[n0:]:
+        f.material_index = idx
+
+
+def _broadleaf(bm):
+    _cone(bm, 6, 0.22, 0.18, 2.4, 1.2, 0)
+    n0 = len(bm.faces)
+    bmesh.ops.create_icosphere(bm, subdivisions=2, radius=2.2, matrix=Matrix.Translation((0, 0, 4.4)) @ Matrix.Diagonal((1, 1, 0.85, 1)))
+    for f in list(bm.faces)[n0:]:
+        f.material_index = 1
+
+
+def _cypress(bm):
+    _cone(bm, 6, 0.16, 0.14, 1.2, 0.6, 0)
+    _cone(bm, 8, 1.0, 0.0, 7.5, 4.9, 1)
+
+
+def _lamp(bm):
+    bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=True, segments=8, radius1=0.08, radius2=0.05, depth=6.5,
+                          matrix=Matrix.Translation((0, 0, 3.25)))
+    for sx, sz, cx in ((1.4, 0.08, 0.65), (0.6, 0.14, 1.35)):
+        bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Translation((cx, 0, 6.45)) @ Matrix.Diagonal((sx, 0.1 if sz < 0.1 else 0.3, sz, 1.0)))
+
+
+def _tree_mats():
+    return (_material("SP_TreeTrunk", (0.25, 0.15, 0.08, 1)), _material("SP_TreeLeaf", (0.12, 0.38, 0.12, 1)))
+
+
+# ------------------------------------------------------------------ ground
 def _planar_uv(me, min_x, min_y, w, h):
     uv = me.uv_layers.get("UVMap") or me.uv_layers.new(name="UVMap")
     for poly in me.polygons:
@@ -226,9 +564,12 @@ def _build_ground(meta, data, coll):
     if terr:
         _remove_objects("SP_Terrain")
         _remove_objects("SP_Basemap")
+        _remove_objects("SP_Sea_Plane")
         cols, rows, z = terr["cols"], terr["rows"], terr["z_grid"]
         dx = (terr["max_x"] - terr["min_x"]) / max(cols - 1, 1)
         dy = (terr["max_y"] - terr["min_y"]) / max(rows - 1, 1)
+        if min(z) <= 0.2:  # coastal: sea-level cells go below the sea plane so it reads as one continuous water surface
+            z = [-1.0 if v <= 0.3 else v for v in z]  # 0.85 m under the plane: no z-fighting at distance
         verts = [(terr["min_x"] + i * dx, terr["min_y"] + j * dy, z[j * cols + i])
                  for j in range(rows) for i in range(cols)]
         faces = [(j * cols + i, j * cols + i + 1, (j + 1) * cols + i + 1, (j + 1) * cols + i)
@@ -238,6 +579,14 @@ def _build_ground(meta, data, coll):
         me.update()
         _planar_uv(me, *ext)
         _new_object("SP_Terrain", me, coll, "SP_Terrain", mat)
+        if min(terr["z_grid"]) <= 0.2:  # coastal terrain: sea plane 1.2x the terrain, below -0.15 m terrain stays hidden under it
+            cx, cy = (terr["min_x"] + terr["max_x"]) / 2, (terr["min_y"] + terr["max_y"]) / 2
+            hw, hh = 0.6 * (terr["max_x"] - terr["min_x"]), 0.6 * (terr["max_y"] - terr["min_y"])
+            sm = bpy.data.meshes.new("SP_Sea_Plane")
+            sm.from_pydata([(cx - hw, cy - hh, -0.15), (cx + hw, cy - hh, -0.15), (cx + hw, cy + hh, -0.15),
+                            (cx - hw, cy + hh, -0.15)], [], [(0, 1, 2, 3)])
+            sm.update()
+            _new_object("SP_Sea_Plane", sm, coll, "SP_Sea_Plane", _pbr("D5_Water"))
         return
     terrain = bpy.data.objects.get("SP_Terrain")
     if terrain is not None:
@@ -251,6 +600,7 @@ def _build_ground(meta, data, coll):
                 terrain.data.materials[0] = mat
             return
         _remove_objects("SP_Terrain")  # extent outgrew the old DEM: fall back to a flat ground plane
+        _remove_objects("SP_Sea_Plane")
     _remove_objects("SP_Basemap")
     x0, y0, w, h = ext
     me = bpy.data.meshes.new("SP_Basemap")
@@ -261,40 +611,121 @@ def _build_ground(meta, data, coll):
     _new_object("SP_Basemap", me, coll, "SP_Basemap", mat)
 
 
-def _build_layer(meta, feats, coll):
+def _link_instance(coll, tag, name, tpl, loc, scale=1.0, rot=0.0):
+    ob = bpy.data.objects.new(name, tpl.data)  # linked mesh instance: 8 GB RAM friendly
+    ob.location, ob.scale, ob.rotation_euler.z = loc, (scale, scale, scale), rot
+    ob["sp_layer"] = tag
+    coll.objects.link(ob)
+
+
+def _label(coll, tag, text, x, y, z, visible, i):
+    cu = bpy.data.curves.new("%s_lbl%d" % (tag, i), 'FONT')
+    cu.body, cu.size, cu.align_x, cu.align_y = text, 4.0, 'CENTER', 'CENTER'
+    ob = bpy.data.objects.new(cu.name, cu)
+    ob.location, ob.rotation_euler = (x, y, z), (math.pi / 2, 0.0, 0.0)
+    ob.hide_viewport = ob.hide_render = not visible
+    ob["sp_layer"], ob["sp_label"] = tag, 1
+    ob.data.materials.append(_material("SP_Label", (0.05, 0.05, 0.06, 1), 0.6))
+    coll.objects.link(ob)
+
+
+def _roof_params(f, rings):
+    """-> (shape, roof_height, wall_height) following the OSM semantics sent by QGIS."""
+    h = f["height"]
+    shape = ROOF_MAP.get(str(f.get("roof_shape") or "flat").lower(), "flat")
+    if shape == "flat":
+        return "flat", 0.0, h
+    xs, ys = [p[0] for p in rings[0]], [p[1] for p in rings[0]]
+    rh = f.get("roof_height") or min(4.0, max(1.5, min(max(xs) - min(xs), max(ys) - min(ys)) * 0.18))
+    if f.get("roof_on_top"):
+        return shape, rh, h
+    if h - rh < 2.5:
+        return "flat", 0.0, h
+    return shape, rh, h - rh
+
+
+def _build_layer(meta, feats, coll, sc):
     tag = "SP_%s_%s" % (meta["sanitized_name"], str(meta["layer_uid"])[:6])
     _remove_objects(tag)
     cat = meta["geom_category"]
     if cat == "tree":
-        tpl = _tree_template()
+        tpls = {"broadleaf": _template(TREE_TPL, _broadleaf, _tree_mats()),
+                "cypress": _template(CYPRESS_TPL, _cypress, _tree_mats())}
         i = 0
         for f in feats:
-            for x, y, z in f.get("points", []):
-                ob = bpy.data.objects.new("%s_%d" % (tag, i), tpl.data)
-                s = 0.8 + ((i * 37) % 5) * 0.1
-                ob.location, ob.scale = (x, y, z), (s, s, s)
-                ob["sp_layer"] = tag
-                coll.objects.link(ob)
+            for p in f.get("points", []):
+                kind = f.get("species") or ("cypress" if i % 6 == 5 else "broadleaf")
+                _link_instance(coll, tag, "%s_%d" % (tag, i), tpls.get(kind, tpls["broadleaf"]), (p[0], p[1], p[2]),
+                               0.8 + ((i * 37) % 5) * 0.1, (i * 53 % 360) * math.pi / 180.0)
                 i += 1
         return [o for o in coll.objects if o.get("sp_layer") == tag]
     bm_main = bmesh.new()
-    for f in feats:
-        try:
-            skirt = f.get("skirt_depth", 0.0)
-            _build_poly(bm_main, f["rings"], f.get("base_z", 0.0) - skirt, f["height"] + skirt, f.get("base_z", 0.0))
-        except Exception:
-            continue
-    mats = {"road": ("SP_Road", (0.06, 0.06, 0.07, 1), 0.9), "green": ("SP_Green", (0.18, 0.45, 0.16, 1), 1.0),
-            "building": ("SP_Building", (0.92, 0.92, 0.9, 1), 0.7)}
+    extra = []
+    if cat == "building":
+        slots = [_pbr(n) for n in BLD_MATS]
+        rl = [_norm_rings(f["rings"]) for f in feats]
+        want = bool(getattr(sc, "sp_facades", True))
+        if want and len(feats) > MAX_FACADE_BUILDINGS:
+            _state["warn"], want = tr("skip"), False
+        party = _party_edges(rl) if want else None
+        for i, f in enumerate(feats):
+            try:
+                rings = rl[i]
+                if not rings:
+                    continue
+                shape, rh, wall = _roof_params(f, rings)
+                bz, skirt = f.get("base_z", 0.0), f.get("skirt_depth", 0.0)
+                mat = M_BRICK if "brick" in str(f.get("material") or "").lower() else M_PLASTER
+                _build_poly(bm_main, rings, bz - skirt, wall + skirt, bz, mat,
+                            (shape, rh, M_TILES if shape != "flat" else M_CONC))
+                if want:
+                    _facade(bm_main, rings, bz, wall, party[i])
+                if f.get("name") and _state["labels"] < MAX_LABELS:
+                    cx = sum(p[0] for p in rings[0]) / len(rings[0])
+                    cy = sum(p[1] for p in rings[0]) / len(rings[0])
+                    _label(coll, tag, f["name"], cx, cy, bz + wall + rh + 2.5, bool(getattr(sc, "sp_labels", False)), _state["labels"])
+                    _state["labels"] += 1
+            except Exception as exc:
+                print("SpatialPulse building skipped:", exc)
+    elif cat == "road":
+        slots = [_pbr(n) for n in ROAD_MATS]
+        lamps = _template(LAMP_TPL, _lamp, [_pbr("D5_Street_Metal")])
+        i = 0
+        for f in feats:
+            if f.get("kind") == "lamp":
+                for p in f.get("points", []):
+                    _link_instance(coll, tag, "%s_lamp%d" % (tag, i), lamps, (p[0], p[1], p[2]), 1.0,
+                                   p[3] if len(p) > 3 else 0.0)
+                    i += 1
+                continue
+            try:
+                bz, skirt = f.get("base_z", 0.0), f.get("skirt_depth", 0.0)
+                _build_poly(bm_main, f["rings"], bz - skirt, f["height"] + skirt, bz,
+                            ROAD_IDX.get(f.get("kind", "asphalt"), 0), None)
+            except Exception:
+                continue
+    else:
+        name, col, rg = ({"green": ("SP_Green", (0.18, 0.45, 0.16, 1), 1.0)}).get(cat, (None,) * 3)
+        slots = [_pbr("D5_Water")] if cat == "water" else [_material(name or "SP_Green", col or (0.18, 0.45, 0.16, 1), rg or 1.0)]
+        for f in feats:
+            try:
+                bz = f.get("base_z", 0.0)
+                _build_poly(bm_main, f["rings"], bz, f["height"], bz, 0, None)
+            except Exception:
+                continue
     me = bpy.data.meshes.new(tag)
     bm_main.to_mesh(me)
     bm_main.free()
+    for m in slots:
+        me.materials.append(m)
     me.update()
-    n, c, r = mats.get(cat, mats["building"])
-    mat = _material(n, c, r)
-    if cat == "building" and bpy.context.scene.get("sp_floor_lines"):
-        _set_floor_lines(mat, True)
-    return [_new_object(tag, me, coll, tag, mat)]
+    if cat == "building" and sc.get("sp_floor_lines"):
+        for n in ("D5_Wall_Plaster", "D5_Wall_Brick"):
+            _set_floor_lines(bpy.data.materials[n], True)
+    ob = bpy.data.objects.new(tag, me)
+    ob["sp_layer"] = tag
+    coll.objects.link(ob)
+    return [o for o in coll.objects if o.get("sp_layer") == tag]
 
 
 def _set_clip_end(meta):
@@ -330,11 +761,15 @@ def _focus(objs):
 
 def _wipe(coll):
     for ob in list(coll.objects):
+        data = ob.data
         bpy.data.objects.remove(ob, do_unlink=True)
+        if data is not None and data.users == 0 and data.name not in TPLS and not isinstance(data, bpy.types.Light):
+            (bpy.data.meshes if isinstance(data, bpy.types.Mesh) else bpy.data.curves).remove(data)
     bpy.data.collections.remove(coll)
-    tpl = bpy.data.objects.get(TREE_TPL)
-    if tpl is not None:
-        bpy.data.objects.remove(tpl, do_unlink=True)
+    for n in TPLS:
+        tpl = bpy.data.objects.get(n)
+        if tpl is not None:
+            bpy.data.objects.remove(tpl, do_unlink=True)
 
 
 def do_import(focus=False):
@@ -342,8 +777,10 @@ def do_import(focus=False):
         return False
     _state["importing"] = True
     try:
+        _state["warn"], _state["labels"] = "", 0
         data = _read_json()
-        meta, feats = data["meta"], data["features"]
+        meta = data["meta"]
+        layers = data.get("layers") or [{"meta": meta, "features": data["features"]}]
         _state["lat"], _state["lon"] = meta.get("center_lat", DEFAULT_LAT), meta.get("center_lon", DEFAULT_LON)
         _state["last_ts"] = meta.get("timestamp", 0.0)
         coll = _collection()
@@ -354,7 +791,9 @@ def do_import(focus=False):
             coll = _collection()
         coll["sp_anchor"] = anchor
         _build_ground(meta, data, coll)
-        objs = _build_layer(meta, feats, coll)
+        objs = []
+        for layer in layers:
+            objs += _build_layer(layer["meta"], layer["features"], coll, bpy.context.scene)
         _set_clip_end(meta)
         update_sun(bpy.context.scene)
         if focus:
@@ -365,6 +804,14 @@ def do_import(focus=False):
 
 
 # --------------------------------------------------------------------- sun
+def tz_for(lat, lon):
+    """UTC offset (h): Turkey (UTC+3 all year) else the nominal 15-degree zone."""
+    return 3.0 if (35.5 <= lat <= 42.5 and lon >= 26.0) else float(round(lon / 15.0))
+
+
+assert (tz_for(38.4317, 27.1362), tz_for(52.5, 13.4), tz_for(51.5, -0.1)) == (3.0, 1.0, 0.0)  # Izmir, Berlin, London
+
+
 def sun_angles(lat, lon, doy, hour, tz=3.0):
     """Return (azimuth from north clockwise, elevation) in radians. Pure math."""
     decl = math.radians(23.45) * math.sin(2 * math.pi * (284 + doy) / 365.0)
@@ -378,8 +825,20 @@ def sun_angles(lat, lon, doy, hour, tz=3.0):
     return az % (2 * math.pi), el
 
 
+def sun_time(scene):
+    return scene.sp_hour + scene.sp_minute / 60.0
+
+
+def golden_hour(lat, lon, doy):
+    """First evening minute (hour, minute) when the sun drops to 6 degrees elevation."""
+    for m in range(12 * 60, 24 * 60):
+        if sun_angles(lat, lon, doy, m / 60.0, tz_for(lat, lon))[1] <= math.radians(6.0):
+            return m // 60, m % 60
+    return 23, 59
+
+
 def update_sun(scene):
-    az, el = sun_angles(_state["lat"], _state["lon"], scene.sp_doy, scene.sp_hour)
+    az, el = sun_angles(_state["lat"], _state["lon"], scene.sp_doy, sun_time(scene), tz_for(_state["lat"], _state["lon"]))
     ob = bpy.data.objects.get(SUN)
     if ob is None:
         ld = bpy.data.lights.new(SUN, 'SUN')
@@ -387,7 +846,9 @@ def update_sun(scene):
         scene.collection.objects.link(ob)
     ld = ob.data
     ld.angle = math.radians(1.5)
-    ld.energy = 4.5 if el > 0 else 0.0
+    ld.energy = 2.2 if el > 0 else 0.0
+    warm = max(0.0, min(1.0, 1.0 - math.degrees(el) / 14.0))  # golden hour: warm light below ~14 degrees
+    ld.color = (1.0, 1.0 - 0.45 * warm, 0.95 - 0.65 * warm)
     if hasattr(ld, "use_shadow"):
         ld.use_shadow = True
     ev = getattr(scene, "eevee", None)
@@ -410,14 +871,22 @@ def _sun_update_cb(self, context):
     update_sun(context.scene)
 
 
+def _labels_cb(self, context):
+    for ob in bpy.data.objects:
+        if ob.get("sp_label"):
+            ob.hide_viewport = ob.hide_render = not self.sp_labels
+
+
 # ------------------------------------------------------------- floor lines
 def _set_floor_lines(mat, on):
     nt = mat.node_tree
     for n in [n for n in nt.nodes if n.name.startswith("SP_FL_")]:
         nt.nodes.remove(n)
-    bsdf = _bsdf(nt)
+    bsdf, base = _bsdf(nt), nt.nodes.get("SP_BASE")
+    if base is None:
+        return
     if not on:
-        bsdf.inputs["Base Color"].default_value = (0.92, 0.92, 0.9, 1)
+        nt.links.new(base.outputs[2], bsdf.inputs["Base Color"])
         return
     tc = nt.nodes.new("ShaderNodeAttribute")  # per-vertex height above each building's ground level
     tc.attribute_type, tc.attribute_name = 'GEOMETRY', "sp_rel_z"
@@ -432,7 +901,6 @@ def _set_floor_lines(mat, on):
     lt.inputs[1].default_value = 0.08
     mix = nt.nodes.new("ShaderNodeMix")
     mix.data_type = 'RGBA'
-    mix.inputs[6].default_value = (0.92, 0.92, 0.9, 1)
     mix.inputs[7].default_value = (0.25, 0.25, 0.27, 1)
     for n, nm in ((tc, "TC"), (add, "ADD"), (mod, "MOD"), (lt, "LT"), (mix, "MIX")):
         n.name = "SP_FL_" + nm
@@ -440,23 +908,34 @@ def _set_floor_lines(mat, on):
     nt.links.new(add.outputs[0], mod.inputs[0])
     nt.links.new(mod.outputs[0], lt.inputs[0])
     nt.links.new(lt.outputs[0], mix.inputs[0])
+    nt.links.new(base.outputs[2], mix.inputs[6])
     nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
 
 
 # ---------------------------------------------------------------- operators
+def default_glb_path():
+    home = os.path.expanduser("~")
+    cands = [os.path.join(home, "Desktop"), os.path.join(home, "OneDrive", "Desktop")]
+    cands += sorted(glob.glob(os.path.join(glob.escape(home), "OneDrive - *", "Desktop")))
+    desk = next((d for d in cands if os.path.isdir(d)), home)
+    return os.path.join(desk, "SpatialPulse_D5_Ready.glb")
+
+
 class SP_OT_import(bpy.types.Operator):
     bl_idname = "spatialpulse.import_qgis"
     bl_label = "Import from QGIS"
 
     def execute(self, context):
         if not os.path.exists(BRIDGE_JSON):
-            self.report({'WARNING'}, "No bridge file yet. Send a layer from QGIS first.")
+            self.report({'WARNING'}, tr("nofile"))
             return {'CANCELLED'}
         try:
             do_import(focus=True)
         except Exception as exc:
-            self.report({'ERROR'}, "Import failed: %s" % exc)
+            self.report({'ERROR'}, tr("impfail") % exc)
             return {'CANCELLED'}
+        if _state["warn"]:
+            self.report({'WARNING'}, _state["warn"])
         return {'FINISHED'}
 
 
@@ -482,6 +961,18 @@ class SP_OT_season(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class SP_OT_golden(bpy.types.Operator):
+    bl_idname = "spatialpulse.golden_hour"
+    bl_label = "Golden Hour"
+
+    def execute(self, context):
+        sc = context.scene
+        h, m = golden_hour(_state["lat"], _state["lon"], sc.sp_doy)
+        sc.sp_hour, sc.sp_minute = h, m
+        update_sun(sc)
+        return {'FINISHED'}
+
+
 class SP_OT_floor_lines(bpy.types.Operator):
     bl_idname = "spatialpulse.floor_lines"
     bl_label = "Toggle Floor Lines (3m)"
@@ -489,9 +980,38 @@ class SP_OT_floor_lines(bpy.types.Operator):
     def execute(self, context):
         on = not context.scene.get("sp_floor_lines", False)
         context.scene["sp_floor_lines"] = on
-        mat = bpy.data.materials.get("SP_Building")
-        if mat is not None:
-            _set_floor_lines(mat, on)
+        for n in ("D5_Wall_Plaster", "D5_Wall_Brick"):
+            mat = bpy.data.materials.get(n)
+            if mat is not None:
+                _set_floor_lines(mat, on)
+        return {'FINISHED'}
+
+
+class SP_OT_export_glb(bpy.types.Operator):
+    bl_idname = "spatialpulse.export_glb"
+    bl_label = "Export D5 Ready .glb"
+    filepath: bpy.props.StringProperty(default="", options={'SKIP_SAVE'})  # empty = Desktop (tests may override)
+
+    def execute(self, context):
+        coll = bpy.data.collections.get(COLL)
+        if coll is None or not coll.objects:
+            self.report({'WARNING'}, tr("nothing"))
+            return {'CANCELLED'}
+        path = self.filepath or default_glb_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        for o in context.view_layer.objects:
+            o.select_set(False)
+        n = 0
+        for o in coll.all_objects:
+            if not o.hide_viewport and o.name in context.view_layer.objects:
+                o.select_set(True)
+                n += 1
+        try:
+            bpy.ops.export_scene.gltf(filepath=path, export_format='GLB', use_selection=True, export_apply=True)
+        except Exception as exc:
+            self.report({'ERROR'}, tr("glbfail") % exc)
+            return {'CANCELLED'}
+        self.report({'INFO'}, tr("glbok") % (n, path))
         return {'FINISHED'}
 
 
@@ -522,7 +1042,7 @@ class SP_OT_clay(bpy.types.Operator):
                     setattr(ev, attr, val)
         if hasattr(sc.view_settings, "view_transform"):
             try:
-                sc.view_settings.view_transform = 'Standard'
+                sc.view_settings.view_transform = 'AgX'
             except TypeError:
                 pass
         update_sun(sc)
@@ -539,23 +1059,33 @@ class SP_PT_panel(bpy.types.Panel):
 
     def draw(self, context):
         sc, lo = context.scene, self.layout
+        lo.prop(sc, "sp_lang", expand=True)
         box = lo.box()
-        box.label(text="Live Bridge", icon='LINKED')
-        box.operator("spatialpulse.import_qgis", icon='IMPORT')
-        box.prop(sc, "sp_auto_sync", toggle=True)
-        box.operator("spatialpulse.clear", icon='TRASH')
+        box.label(text=tr("live"), icon='LINKED')
+        box.operator("spatialpulse.import_qgis", text=tr("import"), icon='IMPORT')
+        box.prop(sc, "sp_auto_sync", text=tr("auto"), toggle=True)
+        box.operator("spatialpulse.clear", text=tr("clear"), icon='TRASH')
         box = lo.box()
-        box.label(text="Sun & Shadow Study", icon='LIGHT_SUN')
-        box.prop(sc, "sp_hour")
-        az, el = sun_angles(_state["lat"], _state["lon"], sc.sp_doy, sc.sp_hour)
-        box.label(text="Yükseklik: %d° | Yön: %d°" % (round(math.degrees(el)), round(math.degrees(az))), icon='LIGHT_SUN')
+        box.label(text=tr("sun"), icon='LIGHT_SUN')
+        box.prop(sc, "sp_hour", text=tr("hour"))
+        box.prop(sc, "sp_minute", text=tr("minute"))
+        az, el = sun_angles(_state["lat"], _state["lon"], sc.sp_doy, sun_time(sc), tz_for(_state["lat"], _state["lon"]))
+        box.label(text="%s: %d° | %s: %d°" % (tr("alt"), round(math.degrees(el)), tr("az"), round(math.degrees(az))),
+                  icon='LIGHT_SUN')
         row = box.row(align=True)
-        for txt, doy in (("21 Haz (Yaz)", 172), ("21 Eyl (Ekinoks)", 264), ("21 Ara (Kış)", 355)):
-            row.operator("spatialpulse.season", text=txt).doy = doy
+        for key, doy in (("summer", 172), ("equinox", 264), ("winter", 355)):
+            row.operator("spatialpulse.season", text=tr(key)).doy = doy
+        box.operator("spatialpulse.golden_hour", text=tr("golden"), icon='LIGHT_SUN')
         box = lo.box()
-        box.label(text="Architectural Maket & Render", icon='SHADING_RENDERED')
-        box.operator("spatialpulse.floor_lines", icon='MESH_GRID')
-        box.operator("spatialpulse.clay", icon='WORLD')
+        box.label(text=tr("maket"), icon='SHADING_RENDERED')
+        box.operator("spatialpulse.floor_lines", text=tr("floors"), icon='MESH_GRID')
+        box.operator("spatialpulse.clay", text=tr("clay"), icon='WORLD')
+        box = lo.box()
+        box.label(text=tr("d5"), icon='EXPORT')
+        box.prop(sc, "sp_facades", text=tr("facades"))
+        box.label(text=tr("reimport"))
+        box.prop(sc, "sp_labels", text=tr("labels"), toggle=True)
+        box.operator("spatialpulse.export_glb", text=tr("glb"), icon='EXPORT')
 
 
 # ------------------------------------------------------------- live watcher
@@ -602,16 +1132,24 @@ def _on_load(_dummy=None):
         _start_timer()
 
 
-classes = (SP_OT_import, SP_OT_clear, SP_OT_season, SP_OT_floor_lines, SP_OT_clay, SP_PT_panel)
+classes = (SP_OT_import, SP_OT_clear, SP_OT_season, SP_OT_golden, SP_OT_floor_lines, SP_OT_export_glb, SP_OT_clay,
+           SP_PT_panel)
+_PROPS = ("sp_auto_sync", "sp_hour", "sp_minute", "sp_doy", "sp_lang", "sp_facades", "sp_labels")
 
 
 def register():
     for c in classes:
         bpy.utils.register_class(c)
-    bpy.types.Scene.sp_auto_sync = bpy.props.BoolProperty(name="Auto-Sync (Live Watch)", default=False, update=_auto_cb)
-    bpy.types.Scene.sp_hour = bpy.props.FloatProperty(name="Hour", default=14.0, min=6.0, max=20.0, update=_sun_update_cb)
-    bpy.types.Scene.sp_doy = bpy.props.IntProperty(
+    P = bpy.props
+    bpy.types.Scene.sp_auto_sync = P.BoolProperty(name="Auto-Sync (Live Watch)", default=False, update=_auto_cb)
+    bpy.types.Scene.sp_hour = P.IntProperty(name="Hour", default=14, min=0, max=23, update=_sun_update_cb)
+    bpy.types.Scene.sp_minute = P.IntProperty(name="Minute", default=0, min=0, max=59, update=_sun_update_cb)
+    bpy.types.Scene.sp_doy = P.IntProperty(
         name="Day of year", default=datetime.date.today().timetuple().tm_yday, min=1, max=366, update=_sun_update_cb)
+    bpy.types.Scene.sp_lang = P.EnumProperty(name="Language", items=(("TR", "TR", "Türkçe"), ("EN", "EN", "English")),
+                                             default="TR")
+    bpy.types.Scene.sp_facades = P.BoolProperty(name="Facades", default=True)
+    bpy.types.Scene.sp_labels = P.BoolProperty(name="Labels", default=False, update=_labels_cb)
     if _on_load not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load)
 
@@ -622,7 +1160,7 @@ def unregister():
         bpy.app.timers.unregister(_timer)
     if _on_load in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load)
-    for p in ("sp_auto_sync", "sp_hour", "sp_doy"):
+    for p in _PROPS:
         if hasattr(bpy.types.Scene, p):
             delattr(bpy.types.Scene, p)
     for c in reversed(classes):

@@ -11,14 +11,18 @@ import tempfile
 import time
 
 from qgis.core import (
-    Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsGeometry,
+    NULL, Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeature, QgsGeometry,
     QgsMapRendererCustomPainterJob, QgsMapSettings, QgsPointXY, QgsProject,
     QgsRasterLayer, QgsRectangle, QgsVectorLayer,
 )
 from qgis.PyQt import sip
-from qgis.PyQt.QtCore import QSize, QTimer
+from qgis.PyQt.QtCore import QSize, Qt, QTimer
 from qgis.PyQt.QtGui import QColor, QIcon, QImage, QPainter
-from qgis.PyQt.QtWidgets import QMessageBox
+from qgis.PyQt.QtWidgets import (
+    QApplication, QCheckBox, QDialog, QDialogButtonBox, QLabel, QMessageBox, QVBoxLayout,
+)
+
+from . import fetchers
 
 try:  # Qt6 moved QAction to QtGui
     from qgis.PyQt.QtGui import QAction
@@ -37,6 +41,28 @@ _DEM_TYPES = tuple(getattr(Qgis.DataType, n) for n in ("Int16", "UInt16", "Int32
 HEIGHT_KEYS = ("yukseklik", "height", "h")
 FLOOR_KEYS = ("kat", "kat_adedi", "floors", "building_levels", "levels")  # OSM building:levels -> building_levels
 GREEN_WORDS = ("park", "yesil", "green")
+WATER_WORDS = ("water", "deniz", "waterway")
+KIND_CATEGORY = {"buildings": "building", "roads": "road", "trees": "tree", "parks": "green", "water": "water"}
+WARN_EXTENT_DEG = 0.03   # fetch window larger than this asks for confirmation (RAM guard)
+ROAD_W = {"motorway": 14.0, "trunk": 12.0, "primary": 10.0, "secondary": 8.5, "tertiary": 7.0, "unclassified": 6.0,
+          "residential": 6.0, "living_street": 5.0, "service": 4.0, "motorway_link": 6.0, "trunk_link": 6.0,
+          "primary_link": 6.0, "secondary_link": 5.0, "tertiary_link": 5.0}
+WALK_W = {"footway": 2.0, "path": 1.6, "pedestrian": 4.0, "steps": 1.6, "track": 2.5}
+BIKE_W = {"cycleway": 2.0}
+MAJOR = ("motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential", "living_street")
+SKIP_HW = ("proposed", "construction", "razed", "abandoned", "corridor", "elevator")
+LAMP_STEP, MAX_DASH, MAX_LAMP, MAX_ZEBRA, TILE_M = 35.0, 6000, 800, 400, 150.0
+FIELDS = {
+    "buildings": "height:double&field=building_levels:double&field=roof_shape:string&field=roof_height:double"
+                 "&field=material:string&field=name:string&field=building:string&field=is_part:integer",
+    "roads": "highway:string&field=lanes:double&field=width:double&field=oneway:string&field=name:string"
+             "&field=surface:string&field=tunnel:string",
+    "trees": "leaf_type:string&field=genus:string&field=species:string&field=height:double",
+    "parks": "natural:string&field=leisure:string&field=landuse:string&field=name:string",
+    "water": "natural:string&field=waterway:string&field=water:string&field=name:string",
+}
+FIELD_NAMES = {k: [p.split(":")[0].replace("field=", "") for p in v.split("&")] for k, v in FIELDS.items()}
+LAYER_STYLE = {"buildings": "#c9c3b8", "parks": "#9ccf8f", "water": "#8cb8e6"}
 
 _TR = str.maketrans({"İ": "I", "ı": "i", "Ş": "S", "ş": "s", "Ğ": "G", "ğ": "g",
                      "Ü": "U", "ü": "u", "Ö": "O", "ö": "o", "Ç": "C", "ç": "c"})
@@ -118,6 +144,61 @@ class _Dem:
         return v
 
 
+def _str(f, fmap, key):
+    real = fmap.get(key)
+    if real is None:
+        return None
+    v = f[real]
+    if v is None or v == NULL or str(v).strip() == "":
+        return None
+    return str(v).strip()
+
+
+def _buf(g, d, flat=True):
+    try:
+        return g.buffer(d, 4, Qgis.EndCapStyle.Flat if flat else Qgis.EndCapStyle.Round, Qgis.JoinStyle.Round, 2.0)
+    except Exception:
+        return g.buffer(d, 4)
+
+
+def _rect_poly(cx, cy, ux, uy, half_len, half_w):
+    """Rectangle polygon (list with one ring of QgsPointXY) centred (cx,cy), long axis unit vector (ux,uy)."""
+    vx, vy = -uy, ux
+    pts = [QgsPointXY(cx + ux * a + vx * b, cy + uy * a + vy * b)
+           for a, b in ((-half_len, -half_w), (half_len, -half_w), (half_len, half_w), (-half_len, half_w))]
+    return [pts]
+
+
+def _unary(geoms):
+    geoms = [g for g in geoms if g is not None and not g.isNull() and not g.isEmpty()]
+    return QgsGeometry.unaryUnion(geoms) if geoms else None
+
+
+class FetchDialog(QDialog):
+    ITEMS = (("buildings", "Binalar / Buildings (OSM)"), ("roads", "Yollar / Roads (OSM)"),
+             ("trees", "Ağaçlar / Trees (OSM)"), ("parks", "Yeşil alanlar / Parks (OSM)"),
+             ("water", "Su / Water (OSM)"), ("dem", "Arazi / DEM (AWS Terrarium)"))
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("SpatialPulse - Fetch Real World Data")
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel("Map canvas extent will be downloaded / Harita görünümü indirilecek:"))
+        self.boxes = {}
+        for key, text in self.ITEMS:
+            cb = QCheckBox(text)
+            cb.setChecked(True)
+            lay.addWidget(cb)
+            self.boxes[key] = cb
+        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+
+    def selected(self):
+        return [k for k, cb in self.boxes.items() if cb.isChecked()]
+
+
 class SpatialPulsePlugin:
     def __init__(self, iface):
         self.iface = iface
@@ -135,15 +216,17 @@ class SpatialPulsePlugin:
     # ------------------------------------------------------------------ UI
     def initGui(self):
         icon = QIcon(os.path.join(self.plugin_dir, "icon.png"))
-        send = QAction(icon, "Send to Blender", self.iface.mainWindow())
-        send.triggered.connect(lambda *_: self.export_active_layer())
-        live = QAction(icon, "Live Edit Sync", self.iface.mainWindow())
+        fetch = QAction(icon, "1. Fetch Real World Data", self.iface.mainWindow())
+        fetch.triggered.connect(lambda *_: self.fetch_real_world())
+        send = QAction(icon, "2. Send to Blender", self.iface.mainWindow())
+        send.triggered.connect(lambda *_: self.send_to_blender())
+        live = QAction(icon, "3. Live Edit Sync", self.iface.mainWindow())
         live.setCheckable(True)
         live.toggled.connect(self._toggle_live)
         reset = QAction(icon, "Reset Origin Anchor", self.iface.mainWindow())
         reset.triggered.connect(lambda *_: self.reset_anchor(notify=True))
         self.live_action = live
-        self.actions = [send, live, reset]
+        self.actions = [fetch, send, live, reset]
         for a in self.actions:
             self.iface.addToolBarIcon(a)
             self.iface.addPluginToMenu("&SpatialPulse", a)
@@ -171,7 +254,7 @@ class SpatialPulsePlugin:
         self.actions = []
 
     def _msg(self, text, level=None):
-        self.iface.messageBar().pushMessage("SpatialPulse", text, level=level or Qgis.MessageLevel.Info, duration=4)
+        self.iface.messageBar().pushMessage("SpatialPulse", text, level=level or Qgis.MessageLevel.Info, duration=6)
 
     # --------------------------------------------------------- anchor state
     def reset_anchor(self, notify=False):
@@ -229,9 +312,129 @@ class SpatialPulsePlugin:
     def _live_export(self):
         layer = self._live_layer
         if layer is not None and not sip.isdeleted(layer):
-            self._export(layer, interactive=False, use_selection=False)
+            self._export(layer, interactive=False, use_selection=False)  # live sync always sends the whole layer
+
+    # ------------------------------------------------------- real-world fetch
+    def _canvas_bbox(self):
+        canvas = self.iface.mapCanvas()
+        wgs = QgsCoordinateReferenceSystem("EPSG:4326")
+        r = QgsCoordinateTransform(canvas.mapSettings().destinationCrs(), wgs, QgsProject.instance()
+                                   ).transformBoundingBox(canvas.extent())
+        return (r.xMinimum(), r.yMinimum(), r.xMaximum(), r.yMaximum())
+
+    def _add_layer(self, layer, kind):
+        proj = QgsProject.instance()
+        for old in proj.mapLayersByName(layer.name()):
+            proj.removeMapLayer(old.id())
+        layer.setCustomProperty("sp_kind", kind)
+        col = LAYER_STYLE.get(kind)
+        if col:
+            try:
+                layer.renderer().symbol().setColor(QColor(col))
+            except Exception:
+                pass
+        proj.addMapLayer(layer)
+
+    @staticmethod
+    def _make_layer(kind, gtype, name, items):
+        lyr = QgsVectorLayer("%s?crs=epsg:4326&field=%s" % (gtype, FIELDS[kind]), name, "memory")
+        feats = []
+        for it in items:
+            f = QgsFeature(lyr.fields())
+            if it["gtype"] == "Polygon":
+                g = QgsGeometry.fromPolygonXY([[QgsPointXY(x, y) for x, y in r + [r[0]]] for r in it["coords"]])
+            elif it["gtype"] == "LineString":
+                g = QgsGeometry.fromPolylineXY([QgsPointXY(x, y) for x, y in it["coords"]])
+            else:
+                g = QgsGeometry.fromPointXY(QgsPointXY(*it["coords"]))
+            f.setGeometry(g)
+            f.setAttributes([it["props"].get(n) for n in FIELD_NAMES[kind]])
+            feats.append(f)
+        lyr.dataProvider().addFeatures(feats)
+        lyr.updateExtents()
+        return lyr
+
+    def fetch_real_world(self):
+        """Toolbar 1: download OSM (Overpass) + AWS Terrarium DEM for the canvas extent into SP_* layers."""
+        dlg = FetchDialog(self.iface.mainWindow())
+        if dlg.exec() != QDialog.DialogCode.Accepted:
+            return False
+        want = dlg.selected()
+        if not want:
+            return False
+        w, s, e, n = bbox = self._canvas_bbox()
+        kw, kh = (e - w) * 111.32 * math.cos(math.radians((s + n) / 2)), (n - s) * 110.57
+        if e - w > WARN_EXTENT_DEG or n - s > WARN_EXTENT_DEG:
+            ans = QMessageBox.question(
+                self.iface.mainWindow(), "SpatialPulse",
+                "The visible area is about %.1f x %.1f km (limit ~%.0f m).\nDownload and 3D data may use a lot of RAM. "
+                "Continue?\nGörünen alan %.1f x %.1f km, RAM yetmeyebilir. Devam?"
+                % (kw, kh, WARN_EXTENT_DEG * 111320 * math.cos(math.radians((s + n) / 2)), kw, kh),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, QMessageBox.StandardButton.No)
+            if ans != QMessageBox.StandardButton.Yes:
+                return False
+        kinds = [k for k in want if k in fetchers.KINDS]
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            if kinds:
+                try:
+                    js = fetchers.fetch_overpass(fetchers.build_query(bbox, kinds), progress=QApplication.processEvents)
+                    res = fetchers.parse_overpass(js, kinds)
+                    names = {"buildings": "SP_Buildings", "roads": "SP_Roads", "trees": "SP_Trees",
+                             "parks": "SP_Parks", "water": "SP_Water"}
+                    gt = {"buildings": "Polygon", "roads": "LineString", "trees": "Point", "parks": "Polygon",
+                          "water": "Polygon"}
+                    counts = []
+                    for k in kinds:
+                        items = res[k]
+                        if k == "water":  # rivers/streams are lines: separate layer, buffered at export time
+                            lines = [i for i in items if i["gtype"] == "LineString"]
+                            items = [i for i in items if i["gtype"] == "Polygon"]
+                            if lines:
+                                self._add_layer(self._make_layer(k, "LineString", "SP_Waterways", lines), k)
+                        if items:
+                            self._add_layer(self._make_layer(k, gt[k], names[k], items), k)
+                        counts.append("%s:%d" % (k, len(res[k])))
+                    self._msg("OSM downloaded (%s)." % ", ".join(counts), Qgis.MessageLevel.Success)
+                except fetchers.FetchError as exc:
+                    self._msg("OSM download failed: %s" % exc, Qgis.MessageLevel.Warning)
+            if "dem" in want:
+                try:
+                    ww, hh, rows, mb = fetchers.fetch_terrarium(bbox, progress=QApplication.processEvents)
+                    path = os.path.join(tempfile.gettempdir(), "spatialpulse_dem_%d.tif" % int(time.time()))
+                    fetchers.write_geotiff(path, ww, hh, rows, mb)
+                    dem = QgsRasterLayer(path, "SP_Auto_DEM")
+                    if not dem.isValid():
+                        raise fetchers.FetchError("DEM GeoTIFF could not be loaded")
+                    proj = QgsProject.instance()
+                    for old in proj.mapLayersByName("SP_Auto_DEM"):
+                        proj.removeMapLayer(old.id())
+                    proj.addMapLayer(dem)
+                    self._msg("AWS Terrarium DEM added (SP_Auto_DEM).", Qgis.MessageLevel.Success)
+                except fetchers.FetchError as exc:
+                    self._msg("DEM download failed: %s" % exc, Qgis.MessageLevel.Warning)
+        except Exception as exc:  # never crash QGIS
+            self._msg("Fetch failed: %s" % exc, Qgis.MessageLevel.Critical)
+            return False
+        finally:
+            QApplication.restoreOverrideCursor()
+        return True
 
     # ------------------------------------------------------------ public API
+    def send_to_blender(self):
+        """Toolbar 2: all visible SP_* vector layers (whole layers); otherwise the active layer."""
+        proj = QgsProject.instance()
+        root = proj.layerTreeRoot()
+        layers = []
+        for lyr in proj.mapLayers().values():
+            if isinstance(lyr, QgsVectorLayer) and lyr.name().startswith("SP_"):
+                node = root.findLayer(lyr.id())
+                if node is not None and node.isVisible():
+                    layers.append(lyr)
+        if layers:
+            return self._export_layers([(l, 0) for l in layers], interactive=True)
+        return self.export_active_layer()
+
     def export_active_layer(self):
         """Public entry point (also for MCP / external agents)."""
         layer = self.iface.activeLayer()
@@ -283,54 +486,53 @@ class SpatialPulsePlugin:
             return False
         # Selection filter only for the manual button; live sync always sends the whole layer.
         sel = layer.selectedFeatureCount() if use_selection else 0
-        count = sel if sel else layer.featureCount()
-        if sel == 0 and count > MAX_FEATURES_NO_PROMPT:
-            if not interactive:
-                self._msg("Live sync skipped: %d features (select some or use Send)." % count, Qgis.MessageLevel.Warning)
-                return False
-            ans = QMessageBox.question(
-                self.iface.mainWindow(), "SpatialPulse",
-                "Layer has %d features and nothing is selected.\nSending may use a lot of RAM. Continue?" % count,
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No)
-            if ans != QMessageBox.StandardButton.Yes:
-                return False
+        return self._export_layers([(layer, sel)], interactive)
+
+    def _export_layers(self, pairs, interactive=True):
+        for layer, sel in pairs:
+            count = sel if sel else layer.featureCount()
+            if sel == 0 and count > MAX_FEATURES_NO_PROMPT:
+                if not interactive:
+                    self._msg("Live sync skipped: %d features (select some or use Send)." % count,
+                              Qgis.MessageLevel.Warning)
+                    return False
+                ans = QMessageBox.question(
+                    self.iface.mainWindow(), "SpatialPulse",
+                    "Layer '%s' has %d features and nothing is selected.\nSending may use a lot of RAM. Continue?"
+                    % (layer.name(), count),
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No)
+                if ans != QMessageBox.StandardButton.Yes:
+                    return False
         try:
-            self._do_export(layer, sel)
+            self._do_export(pairs)
         except Exception as exc:  # never crash QGIS
             self._msg("Export failed: %s" % exc, Qgis.MessageLevel.Critical)
             return False
         return True
 
-    def _do_export(self, layer, sel):
-        wgs = QgsCoordinateReferenceSystem("EPSG:4326")
+    def _category(self, layer):
+        kind = layer.customProperty("sp_kind")
+        if kind in KIND_CATEGORY:
+            return KIND_CATEGORY[kind]
+        lname = sanitize_name(layer.name()).lower()
+        gtype = layer.geometryType()
+        if gtype == Qgis.GeometryType.Point:
+            return "tree"
+        if gtype == Qgis.GeometryType.Line:
+            return "road"
+        if any(w in lname for w in WATER_WORDS):
+            return "water"
+        return "green" if any(w in lname for w in GREEN_WORDS) else "building"
+
+    def _prepare(self, layer, sel):
+        """Pass 1 for one layer: transform, validate, collect (no anchor needed yet)."""
         proj = QgsProject.instance()
         feats = layer.selectedFeatures() if sel else list(layer.getFeatures())
-        lname = sanitize_name(layer.name())
-        gtype = layer.geometryType()
-
-        # Any source CRS (5254, 2320, 4326, 3857, ...) -> metric UTM via the WGS84 centre.
         src = layer.crs() if layer.crs().isValid() else proj.crs()
-        ext = layer.boundingBoxOfSelected() if sel else layer.extent()
-        c = QgsCoordinateTransform(src, wgs, proj).transformBoundingBox(ext).center()
-        if self.anchor is not None and self.utm is not None:
-            cu = QgsCoordinateTransform(wgs, self.utm, proj).transform(c)
-            if math.hypot(cu.x() - self.anchor[0], cu.y() - self.anchor[1]) > AUTO_RESET_M:
-                self.reset_anchor()
-                self._msg("New area is >5 km from the anchor: anchor reset automatically.")
-        if self.utm is None:  # zone fixed by the first layer after a reset
-            self.utm = utm_crs_for(c.y(), c.x())
-        utm = self.utm
-        xf = QgsCoordinateTransform(src, utm, proj)
-
-        if gtype == Qgis.GeometryType.Point:
-            category = "tree"
-        elif gtype == Qgis.GeometryType.Line:
-            category = "road"
-        else:
-            category = "green" if any(w in lname.lower() for w in GREEN_WORDS) else "building"
-
-        # pass 1: transform, validate, collect
+        xf = QgsCoordinateTransform(src, self.utm, proj)
+        category = self._category(layer)
+        gtype = layer.geometryType()
         fmap = self._field_map(layer)
         items, bbox = [], None
         for f in feats:
@@ -341,29 +543,271 @@ class SpatialPulsePlugin:
                 g.transform(xf)
                 if category == "tree":
                     pts = g.asMultiPoint() if g.isMultipart() else [g.asPoint()]
-                    items.append((f, pts, None))
+                    items.append({"f": f, "pts": pts})
                     for p in pts:
                         r = QgsRectangle(p, p)
                         bbox = QgsRectangle(r) if bbox is None else bbox.combineExtentWith(r) or bbox
                     continue
-                if category == "road":
-                    g = g.buffer(2.5, 4)
+                if gtype == Qgis.GeometryType.Line:
+                    if category == "road":
+                        if (_str(f, fmap, "tunnel") or "no") not in ("no", "NULL"):
+                            continue
+                        lines = [part.asPolyline() for part in g.asGeometryCollection()]
+                        lines = [l for l in lines if len(l) >= 2]
+                        if not lines:
+                            continue
+                        items.append({"f": f, "lines": lines})
+                        r = g.boundingBox()
+                        r.grow(15.0)
+                        bbox = QgsRectangle(r) if bbox is None else bbox.combineExtentWith(r) or bbox
+                        continue
+                    g = _buf(g, 3.0, flat=False)  # waterway centre line -> ribbon
                 g = g.makeValid()
                 polys = _polygons(g)
                 if not polys:
                     continue
-                items.append((f, None, polys))
+                items.append({"f": f, "polys": polys, "g": g})
                 r = g.boundingBox()
-                if bbox is None:
-                    bbox = QgsRectangle(r)
-                else:
-                    bbox.combineExtentWith(r)
+                bbox = QgsRectangle(r) if bbox is None else bbox.combineExtentWith(r) or bbox
             except Exception:
                 continue  # isolate bad features
-        if not items or bbox is None:
-            self._msg("No exportable geometry in '%s'." % layer.name(), Qgis.MessageLevel.Warning)
-            return
+        if category == "building":
+            items = self._drop_covered_outlines(items, fmap)
+        return {"layer": layer, "name": sanitize_name(layer.name()), "category": category, "items": items,
+                "bbox": bbox, "fmap": fmap}
 
+    @staticmethod
+    def _is_part(f, fmap):
+        return "is_part" in fmap and str(f[fmap["is_part"]]) in ("1", "True", "true")
+
+    def _drop_covered_outlines(self, items, fmap):
+        """OSM building:part replaces its parent outline (avoid duplicate volumes / z-fighting)."""
+        parts = [(it["g"].boundingBox(), it["g"].centroid(), it["g"].area()) for it in items
+                 if self._is_part(it["f"], fmap)]
+        if not parts:
+            return items
+        keep = []
+        for it in items:
+            if not self._is_part(it["f"], fmap):
+                area, bb = it["g"].area(), it["g"].boundingBox()
+                cov = sum(a for r, c, a in parts if bb.intersects(r) and it["g"].contains(c))
+                if area > 0 and cov >= 0.6 * area:
+                    continue
+            keep.append(it)
+        return keep
+
+    def _emit(self, out, fid, poly, base_off, height, dem, ax, ay, skirt=None, **extra):
+        """One polygon -> feature dict. skirt: None (0), 'auto' (down to lowest DEM vertex + 0.5) or metres."""
+        rings = [r for r in (_ring(rp, ax, ay) for rp in poly) if len(r) >= 3]
+        if not rings:
+            return
+        base_z, sk = 0.0, 0.0
+        if dem:
+            outer = poly[0]
+            step = max(1, len(outer) // 16)
+            zs = [z for z in (dem.z(p.x(), p.y()) for p in outer[::step]) if z is not None]
+            if zs:
+                base_z = round(sum(zs) / len(zs), 2)
+                if skirt == "auto":
+                    sk = round(max(base_z - min(zs), 0.0) + 0.5, 2)
+        if isinstance(skirt, float):
+            sk = skirt
+        d = {"id": fid, "height": height, "base_z": round(base_z + base_off, 2), "skirt_depth": sk, "rings": rings}
+        d.update(extra)
+        out.append(d)
+
+    def _emit_geom(self, out, fid, geom, base_off, height, dem, ax, ay, tile, skirt=None, **extra):
+        if geom is None or geom.isNull() or geom.isEmpty():
+            return
+        parts = [geom]
+        if tile and dem is not None:  # per-tile DEM level so long roads follow the terrain
+            bb = geom.boundingBox()
+            nx, ny = int(bb.width() // TILE_M) + 1, int(bb.height() // TILE_M) + 1
+            if 1 < nx * ny <= 600:
+                parts = []
+                for i in range(nx):
+                    for j in range(ny):
+                        x0, y0 = bb.xMinimum() + i * TILE_M, bb.yMinimum() + j * TILE_M
+                        p = geom.intersection(QgsGeometry.fromRect(QgsRectangle(x0, y0, x0 + TILE_M, y0 + TILE_M)))
+                        if p is not None and not p.isEmpty():
+                            parts.append(p)
+        n = 0
+        for part in parts:
+            for poly in _polygons(part.makeValid()):
+                self._emit(out, "%s_%d" % (fid, n), poly, base_off, height, dem, ax, ay, skirt=skirt, **extra)
+                n += 1
+
+    def _road_features(self, prep, dem, ax, ay, out):
+        """Asphalt (merged at junctions), sidewalk ring, median, dashed centre line, zebra, lamps."""
+        fmap = prep["fmap"]
+        asphalt, side, bike, infos, vkeys = [], [], [], [], {}
+        for it in prep["items"]:
+            f = it["f"]
+            hw = (_str(f, fmap, "highway") or "residential").lower()
+            if hw in SKIP_HW:
+                continue
+            for pts in it["lines"]:
+                qg = QgsGeometry.fromPolylineXY(pts)
+                if hw in WALK_W:
+                    side.append(_buf(qg, WALK_W[hw] / 2.0))
+                    continue
+                if hw in BIKE_W:
+                    bike.append(_buf(qg, BIKE_W[hw] / 2.0))
+                    continue
+                lanes, wv = self._num(f, fmap, ("lanes",)), self._num(f, fmap, ("width",))
+                width = wv or (lanes * 3.0 + 0.6 if lanes else ROAD_W.get(hw, 6.0))
+                width = max(3.0, min(width, 24.0))
+                ow = (_str(f, fmap, "oneway") or "no").lower() in ("yes", "1", "true", "-1")
+                asphalt.append(_buf(qg, width / 2.0))
+                if hw in MAJOR and width >= 5.5:
+                    side.append(_buf(qg, width / 2.0 + 2.0))
+                n = len(infos)
+                infos.append((qg, pts, width, hw in MAJOR, ow))
+                for p in pts:
+                    vkeys.setdefault((round(p.x() * 2), round(p.y() * 2)), set()).add(n)
+        asph = _unary(asphalt)
+        self._emit_geom(out, "asph", asph, 0.12, 0.06, dem, ax, ay, True, skirt=0.4, kind="asphalt")
+        sw = _unary(side)
+        if sw is not None and asph is not None:
+            sw = sw.difference(asph)
+        self._emit_geom(out, "walk", sw, 0.12, 0.18, dem, ax, ay, True, skirt=0.4, kind="sidewalk")
+        bk = _unary(bike)
+        if bk is not None and asph is not None:
+            bk = bk.difference(asph)
+        self._emit_geom(out, "bike", bk, 0.12, 0.08, dem, ax, ay, True, skirt=0.4, kind="bike")
+
+        dashes = zebra = 0
+        lamps = []
+        for n, (qg, pts, width, major, ow) in enumerate(infos):
+            L = qg.length()
+            # vertices shared with another road = junction nodes
+            jn = [p for p in pts if len(vkeys.get((round(p.x() * 2), round(p.y() * 2)), ())) > 1]
+
+            def near_j(pt, r):
+                return any(math.hypot(pt.x() - j.x(), pt.y() - j.y()) < r for j in jn)
+
+            if major and width >= 11.0 and not ow and L > 30.0:  # median, cut open at junctions
+                try:
+                    sub = QgsGeometry(qg.constGet().curveSubstring(5.0, L - 5.0))
+                    med = _buf(sub, 1.0)
+                    cuts = _unary([QgsGeometry.fromPointXY(j).buffer(width / 2.0 + 6.0, 8) for j in jn])
+                    if cuts is not None:
+                        med = med.difference(cuts)
+                    self._emit_geom(out, "med%d" % n, med, 0.12, 0.22, dem, ax, ay, False, skirt=0.4, kind="median")
+                except Exception:
+                    pass
+            elif major and width >= 5.5 and not ow and L > 10.0:  # dashed centre line
+                d = 3.0
+                while d + 3.0 < L - 3.0 and dashes < MAX_DASH:
+                    a, b = qg.interpolate(d).asPoint(), qg.interpolate(d + 3.0).asPoint()
+                    if not near_j(a, width / 2.0 + 4.0):
+                        dx, dy = b.x() - a.x(), b.y() - a.y()
+                        ln = math.hypot(dx, dy) or 1.0
+                        self._emit(out, "dash%d_%d" % (n, dashes),
+                                   _rect_poly((a.x() + b.x()) / 2, (a.y() + b.y()) / 2, dx / ln, dy / ln, 1.5, 0.075),
+                                   0.19, 0.012, dem, ax, ay, kind="marking")
+                        dashes += 1
+                    d += 9.0
+            if major and width >= 5.5 and L > 16.0:
+                for end, dist in ((pts[0], 6.0), (pts[-1], L - 6.0)):
+                    if len(vkeys.get((round(end.x() * 2), round(end.y() * 2)), ())) > 1 and zebra < MAX_ZEBRA:
+                        c = qg.interpolate(dist).asPoint()
+                        c2 = qg.interpolate(dist + 0.5).asPoint()
+                        dx, dy = c2.x() - c.x(), c2.y() - c.y()
+                        ln = math.hypot(dx, dy) or 1.0
+                        ux, uy = dx / ln, dy / ln
+                        k, off = 0, -(width / 2.0 - 0.8)
+                        while off <= width / 2.0 - 0.8 and k < 24:
+                            self._emit(out, "zeb%d_%d_%d" % (n, zebra, k),
+                                       _rect_poly(c.x() - uy * off, c.y() + ux * off, ux, uy, 1.5, 0.25),
+                                       0.19, 0.012, dem, ax, ay, kind="crosswalk")
+                            off += 1.0
+                            k += 1
+                        zebra += 1
+                d, side_sign = LAMP_STEP * 0.5, 1.0
+                while d < L - 5.0 and len(lamps) < MAX_LAMP:
+                    c, c2 = qg.interpolate(d).asPoint(), qg.interpolate(d + 0.5).asPoint()
+                    dx, dy = c2.x() - c.x(), c2.y() - c.y()
+                    ln = math.hypot(dx, dy) or 1.0
+                    off = (width / 2.0 + 1.2) * side_sign
+                    p = QgsPointXY(c.x() - dy / ln * off, c.y() + dx / ln * off)
+                    if not near_j(p, width / 2.0 + 5.0):
+                        z = dem.z(p.x(), p.y()) if dem else None
+                        lamps.append([round(p.x() - ax, 3), round(p.y() - ay, 3), round(z if z is not None else 0.0, 2),
+                                      round(math.atan2(c.y() - p.y(), c.x() - p.x()), 3)])  # arm faces the road
+                    d += LAMP_STEP
+                    side_sign = -side_sign
+        if lamps:
+            out.append({"id": "lamps", "kind": "lamp", "height": 0.0, "base_z": 0.0, "skirt_depth": 0.0,
+                        "rings": [], "points": lamps})
+
+    def _layer_features(self, prep, dem, ax, ay):
+        cat, fmap, out = prep["category"], prep["fmap"], []
+        if cat == "road":
+            self._road_features(prep, dem, ax, ay, out)
+            return out
+        for it in prep["items"]:
+            f = it["f"]
+            try:
+                if cat == "tree":
+                    sp = " ".join(filter(None, (_str(f, fmap, "leaf_type"), _str(f, fmap, "genus"),
+                                                _str(f, fmap, "species")))).lower()
+                    cyp = "needle" in sp or "cupress" in sp or "cypress" in sp or "pinus" in sp
+                    plist = []
+                    for p in it["pts"]:
+                        z = dem.z(p.x(), p.y()) if dem else None
+                        plist.append([round(p.x() - ax, 3), round(p.y() - ay, 3), round(z if z is not None else 0.0, 2)])
+                    out.append({"id": str(f.id()), "height": 0.0, "base_z": 0.0, "skirt_depth": 0.0,
+                                "rings": [], "points": plist, "species": "cypress" if cyp else "broadleaf"})
+                    continue
+                if cat == "building":
+                    h, on_top = self._num(f, fmap, HEIGHT_KEYS), False
+                    if h is None:
+                        k = self._num(f, fmap, FLOOR_KEYS)
+                        h, on_top = (k * 3.0, True) if k else (6.0, False)
+                    extra = {"roof_shape": _str(f, fmap, "roof_shape"),
+                             "roof_height": self._num(f, fmap, ("roof_height",)),
+                             "material": _str(f, fmap, "material"), "name": _str(f, fmap, "name"),
+                             "is_part": self._is_part(f, fmap), "roof_on_top": on_top}
+                    base_off, height, skirt = 0.03, h, "auto"  # anti z-fighting offset (on true DEM level)
+                elif cat == "water":
+                    extra, base_off, height, skirt = {}, 0.05, 0.05, None
+                else:
+                    extra, base_off, height, skirt = {}, 0.08, 0.08, None
+                for i, poly in enumerate(it["polys"]):
+                    self._emit(out, "%s_%d" % (f.id(), i), poly, base_off, height, dem, ax, ay, skirt=skirt, **extra)
+            except Exception:
+                continue
+        return out
+
+    def _do_export(self, pairs):
+        wgs = QgsCoordinateReferenceSystem("EPSG:4326")
+        proj = QgsProject.instance()
+        # WGS84 centres first: one 5 km anchor check for the whole batch, UTM zone fixed by the first layer.
+        centres = []
+        for layer, sel in pairs:
+            src = layer.crs() if layer.crs().isValid() else proj.crs()
+            ext = layer.boundingBoxOfSelected() if sel else layer.extent()
+            centres.append(QgsCoordinateTransform(src, wgs, proj).transformBoundingBox(ext).center())
+        if self.anchor is not None and self.utm is not None:
+            to_utm = QgsCoordinateTransform(wgs, self.utm, proj)
+            for c in centres:
+                cu = to_utm.transform(c)
+                if math.hypot(cu.x() - self.anchor[0], cu.y() - self.anchor[1]) > AUTO_RESET_M:
+                    self.reset_anchor()
+                    self._msg("New area is >5 km from the anchor: anchor reset automatically.")
+                    break
+        if self.utm is None:
+            self.utm = utm_crs_for(centres[0].y(), centres[0].x())
+        utm = self.utm
+
+        preps = [p for p in (self._prepare(l, s) for l, s in pairs) if p["items"] and p["bbox"] is not None]
+        if not preps:
+            self._msg("No exportable geometry in the selected layer(s).", Qgis.MessageLevel.Warning)
+            return
+        bbox = QgsRectangle(preps[0]["bbox"])
+        for p in preps[1:]:
+            bbox.combineExtentWith(p["bbox"])
         if self.anchor is None:
             self.anchor = (bbox.center().x(), bbox.center().y())
         ax, ay = self.anchor
@@ -371,52 +815,13 @@ class SpatialPulsePlugin:
             self.global_extent = QgsRectangle(bbox)
         else:
             self.global_extent.combineExtentWith(bbox)
-        self.sent_ids.add(layer.id())
+        for p in preps:
+            self.sent_ids.add(p["layer"].id())
         gext = self.global_extent
 
         dem_layer, dem = self._find_dem(utm)
         if dem_layer is not None:
             self.sent_ids.add(dem_layer.id())
-
-        # pass 2: build JSON features
-        out = []
-        for f, pts, polys in items:
-            try:
-                if category == "tree":
-                    plist = []
-                    for p in pts:
-                        z = dem.z(p.x(), p.y()) if dem else None
-                        plist.append([round(p.x() - ax, 3), round(p.y() - ay, 3), round(z if z is not None else 0.0, 2)])
-                    out.append({"id": str(f.id()), "height": 0.0, "base_z": 0.0, "skirt_depth": 0.0,
-                                "rings": [], "points": plist})
-                    continue
-                h = self._num(f, fmap, HEIGHT_KEYS)
-                if h is None:
-                    k = self._num(f, fmap, FLOOR_KEYS)
-                    h = k * 3.0 if k else 6.0
-                for i, poly in enumerate(polys):
-                    rings = [r for r in (_ring(rp, ax, ay) for rp in poly) if len(r) >= 3]
-                    if not rings:
-                        continue
-                    base_z, skirt = 0.0, 0.0
-                    if dem:
-                        outer = poly[0]
-                        step = max(1, len(outer) // 16)
-                        zs = [z for z in (dem.z(p.x(), p.y()) for p in outer[::step]) if z is not None]
-                        if zs:
-                            base_z = round(sum(zs) / len(zs), 2)
-                            if category == "building":
-                                skirt = round(max(base_z - min(zs), 0.0) + 0.5, 2)
-                    if category == "building":
-                        height, base_z = h, base_z + 0.03   # anti z-fighting offsets (on true DEM level)
-                    elif category == "green":
-                        height, base_z = 0.08, base_z + 0.08
-                    else:
-                        height, base_z = 0.15, base_z + 0.15
-                    out.append({"id": "%s_%d" % (f.id(), i), "height": height, "base_z": base_z,
-                                "skirt_depth": skirt if category == "building" else 0.0, "rings": rings})
-            except Exception:
-                continue
 
         # terrain over the cumulative extent
         terrain = None
@@ -434,25 +839,29 @@ class SpatialPulsePlugin:
                            "z_grid": [round(z if z is not None else fill, 2) for row in grid for z in row]}
 
         has_basemap = self._render_basemap(gext, utm)
-
         center = QgsCoordinateTransform(utm, wgs, proj).transform(gext.center())
-        meta = {
-            "layer_uid": sanitize_name(layer.id()), "layer_name": layer.name(), "sanitized_name": lname,
-            "geom_category": category, "crs": utm.authid(),
-            "center_lat": round(center.y(), 7), "center_lon": round(center.x(), 7),
-            "anchor_x": ax, "anchor_y": ay,
-            "extent_width": gext.width(), "extent_height": gext.height(),
-            "extent_min_x": round(gext.xMinimum() - ax, 3), "extent_min_y": round(gext.yMinimum() - ay, 3),
-            "has_basemap": has_basemap, "has_terrain": terrain is not None, "timestamp": time.time(),
-        }
-        data = {"meta": meta, "features": out}
+        common = {"crs": utm.authid(), "center_lat": round(center.y(), 7), "center_lon": round(center.x(), 7),
+                  "anchor_x": ax, "anchor_y": ay, "extent_width": gext.width(), "extent_height": gext.height(),
+                  "extent_min_x": round(gext.xMinimum() - ax, 3), "extent_min_y": round(gext.yMinimum() - ay, 3),
+                  "has_basemap": has_basemap, "has_terrain": terrain is not None, "timestamp": time.time()}
+        layers_json, total = [], 0
+        for p in preps:
+            feats = self._layer_features(p, dem, ax, ay)
+            total += len(feats)
+            lyr = p["layer"]
+            meta = dict(common, layer_uid=sanitize_name(lyr.id()), layer_name=lyr.name(), sanitized_name=p["name"],
+                        geom_category=p["category"])
+            layers_json.append({"meta": meta, "features": feats})
+        # protocol: top-level meta/features = first layer (v1 compatible); "layers" = every layer of this send
+        data = {"meta": layers_json[0]["meta"],
+                "features": layers_json[0]["features"] if len(layers_json) == 1 else [], "layers": layers_json}
         if terrain:
             data["terrain"] = terrain
         atomic_write_json(BRIDGE_JSON, data)
         dem_txt = ("DEM: %s (%dx%d grid)" % (dem_layer.name(), terrain["cols"], terrain["rows"])
                    if terrain else ("DEM: %s has no valid cells here" % dem_layer.name() if dem_layer else "No DEM -> flat ground"))
-        self._msg("Sent %d objects from '%s' to Blender. %s" % (len(out), layer.name(), dem_txt),
-                  Qgis.MessageLevel.Success)
+        self._msg("Sent %d objects from %s to Blender. %s"
+                  % (total, ", ".join("'%s'" % p["layer"].name() for p in preps), dem_txt), Qgis.MessageLevel.Success)
 
     def _render_basemap(self, extent, utm):
         layers = [l for l in self.iface.mapCanvas().layers() if l.id() not in self.sent_ids]

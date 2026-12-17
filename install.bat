@@ -5,5 +5,6 @@ if not exist "%DEST%" mkdir "%DEST%"
 xcopy /E /I /Y "spatialpulse_qgis" "%DEST%" >nul
 echo Installed to %DEST%
 echo Restart QGIS and enable "SpatialPulse" in Plugins ^> Manage and Install Plugins.
+echo Toolbar: 1. Fetch Real World Data / 2. Send to Blender / 3. Live Edit Sync / Reset Origin Anchor
 echo Blender: Edit ^> Preferences ^> Add-ons ^> Install from Disk ^> spatialpulse_blender.py
 pause
