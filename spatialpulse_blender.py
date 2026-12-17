@@ -2,7 +2,7 @@
 bl_info = {
     "name": "SpatialPulse - QGIS Live Bridge",
     "author": "SpatialPulse Contributors",
-    "version": (1, 0, 0),
+    "version": (1, 1, 0),
     "blender": (5, 3, 0),
     "location": "3D Viewport > N-Panel > SpatialPulse",
     "description": "Live QGIS to Blender bridge: buildings, roads, trees, DEM terrain, satellite basemap, sun study",
@@ -96,7 +96,7 @@ def _clean_ring(ring):
     return out
 
 
-def _build_poly(bm_main, rings, z0, total_h):
+def _build_poly(bm_main, rings, z0, total_h, ground_z=None):
     """Isolated bmesh: triangle_fill -> drop courtyard triangles -> dissolve -> extrude -> into bm_main."""
     rings = [r for r in (_clean_ring(r) for r in rings) if len(r) >= 3]
     if not rings:
@@ -141,7 +141,13 @@ def _build_poly(bm_main, rings, z0, total_h):
         up = Vector((0.0, 0.0, total_h))
         bmesh.ops.translate(bm, vec=up, verts=[g for g in ext["geom"] if isinstance(g, bmesh.types.BMVert)])
         bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
-        vmap = {v: bm_main.verts.new(v.co) for v in bm.verts}
+        rel = bm_main.verts.layers.float.get("sp_rel_z") or bm_main.verts.layers.float.new("sp_rel_z")
+        gz = z0 if ground_z is None else ground_z
+        vmap = {}
+        for v in bm.verts:
+            nv = bm_main.verts.new(v.co)
+            nv[rel] = v.co.z - gz
+            vmap[v] = nv
         for f in bm.faces:
             try:
                 bm_main.faces.new([vmap[v] for v in f.verts])
@@ -234,15 +240,21 @@ def _build_ground(meta, data, coll):
         _new_object("SP_Terrain", me, coll, "SP_Terrain", mat)
         return
     terrain = bpy.data.objects.get("SP_Terrain")
-    if terrain is not None:  # keep existing DEM, re-map UVs to the (possibly larger) extent
-        _planar_uv(terrain.data, *ext)
-        if terrain.data.materials:
-            terrain.data.materials[0] = mat
-        return
+    if terrain is not None:
+        vs = [v.co for v in terrain.data.vertices]
+        x0, y0, w, h = ext
+        covers = (min(v.x for v in vs) <= x0 + 1.0 and max(v.x for v in vs) >= x0 + w - 1.0 and
+                  min(v.y for v in vs) <= y0 + 1.0 and max(v.y for v in vs) >= y0 + h - 1.0)
+        if covers:  # keep existing DEM; UVs follow the (possibly larger) extent
+            _planar_uv(terrain.data, *ext)
+            if terrain.data.materials:
+                terrain.data.materials[0] = mat
+            return
+        _remove_objects("SP_Terrain")  # extent outgrew the old DEM: fall back to a flat ground plane
     _remove_objects("SP_Basemap")
     x0, y0, w, h = ext
     me = bpy.data.meshes.new("SP_Basemap")
-    me.from_pydata([(x0, y0, -0.05), (x0 + w, y0, -0.05), (x0 + w, y0 + h, -0.05), (x0, y0 + h, -0.05)],
+    me.from_pydata([(x0, y0, -0.25), (x0 + w, y0, -0.25), (x0 + w, y0 + h, -0.25), (x0, y0 + h, -0.25)],
                    [], [(0, 1, 2, 3)])
     me.update()
     _planar_uv(me, *ext)
@@ -269,7 +281,7 @@ def _build_layer(meta, feats, coll):
     for f in feats:
         try:
             skirt = f.get("skirt_depth", 0.0)
-            _build_poly(bm_main, f["rings"], f.get("base_z", 0.0) - skirt, f["height"] + skirt)
+            _build_poly(bm_main, f["rings"], f.get("base_z", 0.0) - skirt, f["height"] + skirt, f.get("base_z", 0.0))
         except Exception:
             continue
     mats = {"road": ("SP_Road", (0.06, 0.06, 0.07, 1), 0.9), "green": ("SP_Green", (0.18, 0.45, 0.16, 1), 1.0),
@@ -316,6 +328,15 @@ def _focus(objs):
                 return
 
 
+def _wipe(coll):
+    for ob in list(coll.objects):
+        bpy.data.objects.remove(ob, do_unlink=True)
+    bpy.data.collections.remove(coll)
+    tpl = bpy.data.objects.get(TREE_TPL)
+    if tpl is not None:
+        bpy.data.objects.remove(tpl, do_unlink=True)
+
+
 def do_import(focus=False):
     if _state["importing"]:
         return False
@@ -326,6 +347,12 @@ def do_import(focus=False):
         _state["lat"], _state["lon"] = meta.get("center_lat", DEFAULT_LAT), meta.get("center_lon", DEFAULT_LON)
         _state["last_ts"] = meta.get("timestamp", 0.0)
         coll = _collection()
+        anchor = [float(meta.get("anchor_x", 0.0)), float(meta.get("anchor_y", 0.0))]
+        old = coll.get("sp_anchor")
+        if old is not None and (abs(old[0] - anchor[0]) > 1e-3 or abs(old[1] - anchor[1]) > 1e-3):
+            _wipe(coll)  # QGIS reset the origin: old layers would sit kilometres away
+            coll = _collection()
+        coll["sp_anchor"] = anchor
         _build_ground(meta, data, coll)
         objs = _build_layer(meta, feats, coll)
         _set_clip_end(meta)
@@ -359,8 +386,19 @@ def update_sun(scene):
         ob = bpy.data.objects.new(SUN, ld)
         scene.collection.objects.link(ob)
     ld = ob.data
-    ld.angle = math.radians(0.53)
-    ld.energy = 4.0 if el > 0 else 0.0
+    ld.angle = math.radians(1.5)
+    ld.energy = 4.5 if el > 0 else 0.0
+    if hasattr(ld, "use_shadow"):
+        ld.use_shadow = True
+    ev = getattr(scene, "eevee", None)
+    if ev is not None:  # sharp EEVEE shadows; every attribute guarded for API drift
+        for attr, val in (("use_shadows", True), ("use_shadow_jitter_viewport", True),
+                          ("shadow_ray_count", 3), ("shadow_step_count", 12), ("light_threshold", 0.001)):
+            if hasattr(ev, attr):
+                try:
+                    setattr(ev, attr, val)
+                except (TypeError, ValueError):
+                    pass
     if hasattr(ld, "shadow_cascade_max_distance"):
         ld.shadow_cascade_max_distance = 5000.0
     v = Vector((math.sin(az) * math.cos(el), math.cos(az) * math.cos(el), math.sin(el)))
@@ -381,8 +419,11 @@ def _set_floor_lines(mat, on):
     if not on:
         bsdf.inputs["Base Color"].default_value = (0.92, 0.92, 0.9, 1)
         return
-    tc = nt.nodes.new("ShaderNodeTexCoord")
-    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    tc = nt.nodes.new("ShaderNodeAttribute")  # per-vertex height above each building's ground level
+    tc.attribute_type, tc.attribute_name = 'GEOMETRY', "sp_rel_z"
+    add = nt.nodes.new("ShaderNodeMath")  # shift bands 10 cm above each floor: roof (k*3 m) never sits on a band edge
+    add.operation = 'ADD'
+    add.inputs[1].default_value = 2.9
     mod = nt.nodes.new("ShaderNodeMath")
     mod.operation = 'MODULO'
     mod.inputs[1].default_value = 3.0
@@ -393,10 +434,10 @@ def _set_floor_lines(mat, on):
     mix.data_type = 'RGBA'
     mix.inputs[6].default_value = (0.92, 0.92, 0.9, 1)
     mix.inputs[7].default_value = (0.25, 0.25, 0.27, 1)
-    for n, nm in ((tc, "TC"), (sep, "SEP"), (mod, "MOD"), (lt, "LT"), (mix, "MIX")):
+    for n, nm in ((tc, "TC"), (add, "ADD"), (mod, "MOD"), (lt, "LT"), (mix, "MIX")):
         n.name = "SP_FL_" + nm
-    nt.links.new(tc.outputs["Object"], sep.inputs["Vector"])
-    nt.links.new(sep.outputs["Z"], mod.inputs[0])
+    nt.links.new(tc.outputs["Fac"], add.inputs[0])
+    nt.links.new(add.outputs[0], mod.inputs[0])
     nt.links.new(mod.outputs[0], lt.inputs[0])
     nt.links.new(lt.outputs[0], mix.inputs[0])
     nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
@@ -426,13 +467,7 @@ class SP_OT_clear(bpy.types.Operator):
     def execute(self, context):
         coll = bpy.data.collections.get(COLL)
         if coll is not None:
-            for ob in list(coll.objects):
-                bpy.data.objects.remove(ob, do_unlink=True)
-            bpy.data.collections.remove(coll)
-        for name in (TREE_TPL,):
-            ob = bpy.data.objects.get(name)
-            if ob is not None:
-                bpy.data.objects.remove(ob, do_unlink=True)
+            _wipe(coll)
         bpy.data.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
         return {'FINISHED'}
 
@@ -491,10 +526,6 @@ class SP_OT_clay(bpy.types.Operator):
             except TypeError:
                 pass
         update_sun(sc)
-        ob = bpy.data.objects.get(SUN)
-        if ob is not None:
-            ob.data.energy = max(ob.data.energy, 3.0)
-            ob.data.angle = math.radians(2.0)  # soft studio shadows
         return {'FINISHED'}
 
 
@@ -516,11 +547,11 @@ class SP_PT_panel(bpy.types.Panel):
         box = lo.box()
         box.label(text="Sun & Shadow Study", icon='LIGHT_SUN')
         box.prop(sc, "sp_hour")
+        az, el = sun_angles(_state["lat"], _state["lon"], sc.sp_doy, sc.sp_hour)
+        box.label(text="Yükseklik: %d° | Yön: %d°" % (round(math.degrees(el)), round(math.degrees(az))), icon='LIGHT_SUN')
         row = box.row(align=True)
-        op = row.operator("spatialpulse.season", text="21 Haziran (Yaz)")
-        op.doy = 172
-        op = row.operator("spatialpulse.season", text="21 Aralik (Kis)")
-        op.doy = 355
+        for txt, doy in (("21 Haz (Yaz)", 172), ("21 Eyl (Ekinoks)", 264), ("21 Ara (Kış)", 355)):
+            row.operator("spatialpulse.season", text=txt).doy = doy
         box = lo.box()
         box.label(text="Architectural Maket & Render", icon='SHADING_RENDERED')
         box.operator("spatialpulse.floor_lines", icon='MESH_GRID')
@@ -538,7 +569,7 @@ def _timer():
             if mt != _state["last_mtime"]:
                 _state["last_mtime"] = mt
                 if _read_json()["meta"].get("timestamp", 0.0) != _state["last_ts"]:
-                    do_import(focus=False)
+                    do_import(focus=True)
     except (OSError, ValueError, KeyError):
         pass  # file mid-write; retry next tick
     except Exception as exc:

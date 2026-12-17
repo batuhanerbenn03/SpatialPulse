@@ -30,6 +30,9 @@ BRIDGE_PNG = os.path.join(tempfile.gettempdir(), "spatialpulse_basemap.png")
 MAX_FEATURES_NO_PROMPT = 2000
 MAX_BASEMAP_PX = 1536
 MAX_GRID = 80
+AUTO_RESET_M = 5000.0
+_DEM_TYPES = tuple(getattr(Qgis.DataType, n) for n in ("Int16", "UInt16", "Int32", "UInt32", "Float32", "Float64")
+                   if hasattr(Qgis.DataType, n))
 
 HEIGHT_KEYS = ("yukseklik", "height", "h")
 FLOOR_KEYS = ("kat", "kat_adedi", "floors")
@@ -146,11 +149,18 @@ class SpatialPulsePlugin:
             self.iface.addPluginToMenu("&SpatialPulse", a)
         self.iface.currentLayerChanged.connect(self._on_current_layer_changed)
         QgsProject.instance().layerWillBeRemoved.connect(self._on_layer_removed)
+        QgsProject.instance().cleared.connect(self._on_project_cleared)
+
+    def _on_project_cleared(self):
+        self._unbind_live()
+        self.reset_anchor()
 
     def unload(self):
+        self._debounce.stop()
         self._unbind_live()
         for sig, slot in ((self.iface.currentLayerChanged, self._on_current_layer_changed),
-                          (QgsProject.instance().layerWillBeRemoved, self._on_layer_removed)):
+                          (QgsProject.instance().layerWillBeRemoved, self._on_layer_removed),
+                          (QgsProject.instance().cleared, self._on_project_cleared)):
             try:
                 sig.disconnect(slot)
             except (TypeError, RuntimeError):
@@ -203,6 +213,7 @@ class SpatialPulsePlugin:
             self._live_layer, self._live_signals = layer, sigs
 
     def _unbind_live(self):
+        self._debounce.stop()
         layer = self._live_layer
         if layer is not None and not sip.isdeleted(layer):
             for sig in self._live_signals:
@@ -223,7 +234,17 @@ class SpatialPulsePlugin:
     # ------------------------------------------------------------ public API
     def export_active_layer(self):
         """Public entry point (also for MCP / external agents)."""
-        return self._export(self.iface.activeLayer(), interactive=True)
+        layer = self.iface.activeLayer()
+        if layer is None or sip.isdeleted(layer) or not isinstance(layer, QgsVectorLayer):
+            vecs = [l for l in QgsProject.instance().mapLayers().values() if isinstance(l, QgsVectorLayer)]
+            if len(vecs) == 1:
+                layer = vecs[0]
+            else:
+                kind = "raster" if isinstance(layer, QgsRasterLayer) else "no"
+                self._msg("Active layer is %s vector layer. Select a vector layer (buildings, roads or trees)." % kind,
+                          Qgis.MessageLevel.Warning)
+                return False
+        return self._export(layer, interactive=True)
 
     # -------------------------------------------------------------- helpers
     @staticmethod
@@ -247,7 +268,8 @@ class SpatialPulsePlugin:
     def _find_dem(self, utm):
         root = QgsProject.instance().layerTreeRoot()
         for lyr in QgsProject.instance().mapLayers().values():
-            if isinstance(lyr, QgsRasterLayer) and lyr.isValid() and lyr.bandCount() == 1:
+            if (isinstance(lyr, QgsRasterLayer) and lyr.isValid() and lyr.bandCount() == 1
+                    and lyr.dataProvider().dataType(1) in _DEM_TYPES):  # Byte / ARGB32 imagery excluded
                 node = root.findLayer(lyr.id())
                 if node is not None and node.isVisible():
                     return lyr, _Dem(lyr, utm)
@@ -286,13 +308,19 @@ class SpatialPulsePlugin:
         lname = sanitize_name(layer.name())
         gtype = layer.geometryType()
 
-        # UTM zone is fixed by the first exported layer's centre.
-        if self.utm is None:
-            ext = layer.boundingBoxOfSelected() if sel else layer.extent()
-            c = QgsCoordinateTransform(layer.crs(), wgs, proj).transformBoundingBox(ext).center()
+        # Any source CRS (5254, 2320, 4326, 3857, ...) -> metric UTM via the WGS84 centre.
+        src = layer.crs() if layer.crs().isValid() else proj.crs()
+        ext = layer.boundingBoxOfSelected() if sel else layer.extent()
+        c = QgsCoordinateTransform(src, wgs, proj).transformBoundingBox(ext).center()
+        if self.anchor is not None and self.utm is not None:
+            cu = QgsCoordinateTransform(wgs, self.utm, proj).transform(c)
+            if math.hypot(cu.x() - self.anchor[0], cu.y() - self.anchor[1]) > AUTO_RESET_M:
+                self.reset_anchor()
+                self._msg("New area is >5 km from the anchor: anchor reset automatically.")
+        if self.utm is None:  # zone fixed by the first layer after a reset
             self.utm = utm_crs_for(c.y(), c.x())
         utm = self.utm
-        xf = QgsCoordinateTransform(layer.crs(), utm, proj)
+        xf = QgsCoordinateTransform(src, utm, proj)
 
         if gtype == Qgis.GeometryType.Point:
             category = "tree"
@@ -379,11 +407,11 @@ class SpatialPulsePlugin:
                             if category == "building":
                                 skirt = round(max(base_z - min(zs), 0.0) + 0.5, 2)
                     if category == "building":
-                        height, base_z = h, base_z + 0.02
+                        height, base_z = h, base_z + 0.03   # anti z-fighting offsets (on true DEM level)
                     elif category == "green":
-                        height = 0.08
+                        height, base_z = 0.08, base_z + 0.08
                     else:
-                        height = 0.15
+                        height, base_z = 0.15, base_z + 0.15
                     out.append({"id": "%s_%d" % (f.id(), i), "height": height, "base_z": base_z,
                                 "skirt_depth": skirt if category == "building" else 0.0, "rings": rings})
             except Exception:
@@ -420,7 +448,10 @@ class SpatialPulsePlugin:
         if terrain:
             data["terrain"] = terrain
         atomic_write_json(BRIDGE_JSON, data)
-        self._msg("Sent %d objects from '%s' to Blender." % (len(out), layer.name()), Qgis.MessageLevel.Success)
+        dem_txt = ("DEM: %s (%dx%d grid)" % (dem_layer.name(), terrain["cols"], terrain["rows"])
+                   if terrain else ("DEM: %s has no valid cells here" % dem_layer.name() if dem_layer else "No DEM -> flat ground"))
+        self._msg("Sent %d objects from '%s' to Blender. %s" % (len(out), layer.name(), dem_txt),
+                  Qgis.MessageLevel.Success)
 
     def _render_basemap(self, extent, utm):
         layers = [l for l in self.iface.mapCanvas().layers() if l.id() not in self.sent_ids]

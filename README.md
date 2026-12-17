@@ -45,7 +45,9 @@ Build the QGIS repository package: `python build_release.py` → `spatialpulse_q
 
 Layer types: polygons → buildings (`park`/`yesil`/`green` in the name → green areas), lines → 5 m roads, points → instanced trees.
 Height: `yukseklik` / `yükseklik` / `height` / `h`, else `kat`·3 m (`kat_adedi`, `floors`), else 6 m.
-A visible single-band raster is used as DEM (NoData, NaN and values < -500 are ignored).
+A visible single-band raster of type Int16/UInt16/Int32/UInt32/Float32/Float64 is used as DEM (Byte/ARGB imagery is never treated as DEM; NoData, NaN and values < -500 are ignored). The DEM status is shown in the QGIS message bar.
+
+**Auto anchor reset:** opening a new QGIS project, or exporting a layer whose centre is more than 5 km from the current anchor, resets the anchor and cumulative extent. Blender detects the new anchor and clears the old SpatialPulse layers, so nothing is left kilometres away. Ground levels: DEM terrain stays at true elevation; buildings/green/roads sit +0.03/+0.08/+0.15 m above it (anti z-fighting); without a DEM the flat ground plane is at -0.25 m.
 Layers with more than 2000 features and no selection ask for confirmation first (8 GB RAM guard).
 
 MCP / external agents: `qgis.utils.plugins['spatialpulse_qgis'].export_active_layer()`
@@ -54,7 +56,7 @@ MCP / external agents: `qgis.utils.plugins['spatialpulse_qgis'].export_active_la
 
 Uses the real `center_lat` / `center_lon` from the exported area (fallback Menemen 38.5929, 27.0825), UTC+3.
 1. Drag **Hour** (06:00–20:00).
-2. **21 Haziran (Yaz)** / **21 Aralik (Kis)** jump to the solstices.
+2. **21 Haz (Yaz)**, **21 Eyl (Ekinoks)** and **21 Ara (Kış)** jump to the solstices/equinox; the panel shows the live `Yükseklik / Yön`.
 3. `SpatialPulse_Sun` is created/updated automatically; **Setup Studio Clay Render** gives soft shadows and a clean grey-white studio world.
 4. **Toggle Floor Lines (3m)** adds horizontal storey lines with a shader only — zero extra polygons.
 
