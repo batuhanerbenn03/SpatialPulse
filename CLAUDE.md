@@ -21,7 +21,7 @@ Repo: QGIS -> Blender köprüsü (`spatialpulse_qgis/` PyQGIS eklentisi, `spatia
 - `alsancak_*.gpkg` untracked kalır, asla ekleme. `git add -A` yasak; dosyaları tek tek ekle.
 - Commit sonuna: `Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>`
 - Bağımlılık ekleme (stdlib + PyQGIS). Çalışan özelliği bozma.
-- Testler: `python -m unittest tests.test_fetchers` + `blender.exe -b --python tests/blender_check.py`.
+- Testler: `python -m unittest tests.test_fetchers` + `blender.exe -b --python tests/blender_check.py` + `blender.exe -b --python tests/blender_bvh_check.py` (BVHTree ışın kanıtı: 0 gömülü, 0 havada).
 
 ## 5. Geometri sözleşmesi (v3.5)
 - Z üst yüzeyleri (DEM üstü): asfalt 0.08 < çizgi/zebra 0.12 < park 0.18 < kaldırım/bisiklet/refüj 0.22 < bordür 0.25 (`fetchers.Z_OFF`).
@@ -31,3 +31,4 @@ Repo: QGIS -> Blender köprüsü (`spatialpulse_qgis/` PyQGIS eklentisi, `spatia
 - Lamba/ağaç: yalnız kaldırım/refüj/park, asfalt/zebra/bina(<1.5 m) dışı. Tüm katmanlar seçili bbox'a kırpılır (binalar centroid ile).
 - İndirme `QgsTask` ile arka planda; QGIS nesnelerine yalnızca ana iş parçacığında dokun.
 - Yükseklikte (Z~120 m) float32 hassasiyeti ~1e-5: Z eşitlik toleransı en az 1e-3 olsun (1e-6 çatıları sessizce yok eder). Testlerde 120 m'lik tepe senaryosu zorunlu.
+- Yol/park/kaldırım giydirme: poligon arazi üçgenlerinin ızgara+köşegen düzlemleriyle `bisect_plane` ile kesilir (`_split_on_terrain`); kenar bölmek yetmez (kıvrımda kiriş araziye gömülür/asılır). Blender paneli `vX | DEM: OK/--` gösterir: eski betik/arazisiz durum görünür olsun.

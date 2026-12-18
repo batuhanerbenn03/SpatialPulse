@@ -2,7 +2,7 @@
 bl_info = {
     "name": "SpatialPulse - QGIS Live Bridge",
     "author": "SpatialPulse Contributors",
-    "version": (3, 4, 0),
+    "version": (3, 9, 0),
     "blender": (5, 3, 0),
     "location": "3D Viewport > N-Panel > SpatialPulse",
     "description": "QGIS to Blender bridge: buildings, roofs, facades, roads, trees, water, DEM terrain, D5 PBR materials, "
@@ -50,7 +50,7 @@ ROOF_MAP = {"gabled": "gabled", "gambrel": "gabled", "mansard": "hipped", "saltb
             "half-hipped": "hipped", "pyramidal": "pyramidal", "dome": "pyramidal", "flat": "flat"}
 
 _state = {"auto": False, "last_ts": 0.0, "last_mtime": 0.0, "importing": False,
-          "lat": DEFAULT_LAT, "lon": DEFAULT_LON, "warn": "", "labels": 0, "zfn": None}
+          "lat": DEFAULT_LAT, "lon": DEFAULT_LON, "warn": "", "labels": 0, "zfn": None, "terrain": False}
 
 # ----------------------------------------------------------------- TR | EN
 _T = {
@@ -416,6 +416,38 @@ def _roof_faces(bm, loop, ztop, shape, rh, mat):
                 pass
 
 
+def _split_on_terrain(bm, zfn):
+    """Bisect the flat mesh along the terrain grid lines and diagonals (the exact edges of SP_Terrain's triangles), so every
+    resulting face sits inside a single terrain triangle and a per-vertex terrain(x, y) + offset matches the surface
+    EXACTLY (no chord can cut through a ridge). Falls back to edge subdivision without a grid or for huge polygons."""
+    g = getattr(zfn, "grid", None)
+    xs, ys = [v.co.x for v in bm.verts], [v.co.y for v in bm.verts]
+    planes = []
+    if g is not None:
+        x0, y0, dx, dy = g
+        us, vs = [(x - x0) / dx for x in xs], [(y - y0) / dy for y in ys]
+        ws = [(x - x0) / dx - (y - y0) / dy for x, y in zip(xs, ys)]
+        for k in range(math.floor(min(us)) + 1, math.ceil(max(us))):
+            planes.append(((x0 + k * dx, 0.0, 0.0), (1.0, 0.0, 0.0)))
+        for k in range(math.floor(min(vs)) + 1, math.ceil(max(vs))):
+            planes.append(((0.0, y0 + k * dy, 0.0), (0.0, 1.0, 0.0)))
+        n = Vector((1.0 / dx, -1.0 / dy, 0.0)).normalized()
+        for k in range(math.floor(min(ws)) + 1, math.ceil(max(ws))):
+            planes.append(((x0 + k * dx, y0, 0.0), (n.x, n.y, 0.0)))
+    if g is None or len(planes) > 1200:
+        for _ in range(12):
+            long_e = [e for e in bm.edges if e.calc_length() > FOLLOW_STEP]
+            if not long_e:
+                break
+            bmesh.ops.subdivide_edges(bm, edges=long_e, cuts=1, use_grid_fill=True)
+            bmesh.ops.triangulate(bm, faces=list(bm.faces))
+        return
+    for co, no in planes:
+        bmesh.ops.bisect_plane(bm, geom=list(bm.verts) + list(bm.edges) + list(bm.faces), dist=1e-5,
+                               plane_co=Vector(co), plane_no=Vector(no))
+    bmesh.ops.triangulate(bm, faces=list(bm.faces))
+
+
 def _build_poly(bm_main, rings, z0, total_h, ground_z=None, mat=0, roof=None, zfn=None, z_off=0.0):
     """Isolated bmesh: triangle_fill -> drop courtyard triangles -> dissolve -> extrude (+roof) -> into bm_main.
     roof = (shape, roof_height, roof_material) or None (flat top gets the roof material too)."""
@@ -456,14 +488,9 @@ def _build_poly(bm_main, rings, z0, total_h, ground_z=None, mat=0, roof=None, zf
         if not bm.faces:
             return
         bmesh.ops.dissolve_limit(bm, angle_limit=0.01745, verts=bm.verts, edges=bm.edges)
-        if zfn is not None:  # drape: refine to <= FOLLOW_STEP edges, top = terrain(x, y) + z_off, slab hangs down total_h
+        if zfn is not None:  # drape: cut along EVERY terrain triangle edge, then each piece lies in ONE terrain plane
             bmesh.ops.triangulate(bm, faces=list(bm.faces))
-            for _ in range(6):
-                long_e = [e for e in bm.edges if e.calc_length() > FOLLOW_STEP]
-                if not long_e:
-                    break
-                bmesh.ops.subdivide_edges(bm, edges=long_e, cuts=1, use_grid_fill=True)
-                bmesh.ops.triangulate(bm, faces=list(bm.faces))
+            _split_on_terrain(bm, zfn)
             for v in bm.verts:
                 v.co.z = zfn(v.co.x, v.co.y) + z_off
             ext = bmesh.ops.extrude_face_region(bm, geom=list(bm.faces))
@@ -980,6 +1007,8 @@ def do_import(focus=False):
         coll["sp_anchor"] = anchor
         _build_ground(meta, data, coll)
         _state["zfn"] = _make_zfn()
+        _state["terrain"] = _state["zfn"] is not None
+        print("SpatialPulse v%d.%d.%d import: terrain=%s" % (bl_info["version"] + (_state["terrain"],)))
         objs = []
         for layer in layers:
             objs += _build_layer(layer["meta"], layer["features"], coll, bpy.context.scene)
@@ -1268,6 +1297,7 @@ class SP_PT_panel(bpy.types.Panel):
     def draw(self, context):
         sc, lo = context.scene, self.layout
         lo.prop(sc, "sp_lang", expand=True)
+        lo.label(text="v%d.%d.%d | DEM: %s" % (bl_info["version"] + ("OK" if _state["terrain"] else "-- (flat!)"),))
         box = lo.box()
         box.label(text=tr("live"), icon='LINKED')
         box.operator("spatialpulse.import_qgis", text=tr("import"), icon='IMPORT')
