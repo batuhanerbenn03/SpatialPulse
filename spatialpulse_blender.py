@@ -2,7 +2,7 @@
 bl_info = {
     "name": "SpatialPulse - QGIS Live Bridge",
     "author": "SpatialPulse Contributors",
-    "version": (3, 2, 0),
+    "version": (3, 4, 0),
     "blender": (5, 3, 0),
     "location": "3D Viewport > N-Panel > SpatialPulse",
     "description": "QGIS to Blender bridge: buildings, roofs, facades, roads, trees, water, DEM terrain, D5 PBR materials, "
@@ -32,6 +32,12 @@ LAMP_TPL = "_SP_Street_Lamp"
 TPLS = (TREE_TPL, CYPRESS_TPL, LAMP_TPL)
 DEFAULT_LAT, DEFAULT_LON = 38.4317, 27.1362  # Izmir / Alsancak, DEU Rectorate
 MAX_FACADE_BUILDINGS, MAX_LABELS = 300, 250
+# Verify Source Colors: building height provenance (linear RGBA) - non destructive overlay on the PBR materials
+VERIFY_MATS = ("D5_Wall_Plaster", "D5_Wall_Brick", "D5_Roof_Tiles", "D5_Roof_Concrete")
+SRC_COLORS = {"USER_VERIFIED": (0.02, 0.30, 0.08, 1.0), "OSM_REAL": (0.45, 0.85, 0.30, 1.0),
+              "SAT_GHSL_DSM": (0.10, 0.35, 0.95, 1.0), "URBAN_EST": (1.0, 0.50, 0.05, 1.0),
+              "DEFAULT_6M": (0.5, 0.5, 0.5, 1.0), "MANUAL": (0.5, 0.5, 0.5, 1.0)}
+LEGEND = ("USER_VERIFIED", "OSM_REAL", "SAT_GHSL_DSM", "URBAN_EST", "DEFAULT_6M")
 
 # building / road material slots (material_index)
 BLD_MATS = ("D5_Wall_Plaster", "D5_Wall_Brick", "D5_Roof_Tiles", "D5_Roof_Concrete", "D5_Window_Glass",
@@ -62,6 +68,12 @@ _T = {
     "impfail": ("İçe aktarma başarısız: %s", "Import failed: %s"),
     "nothing": ("Dışa aktarılacak bir şey yok. Önce QGIS'ten alın.", "Nothing to export. Import from QGIS first."),
     "glbfail": ("GLB dışa aktarma başarısız: %s", "GLB export failed: %s"),
+    "verify": ("Kaynak Renklerini Doğrula", "Verify Source Colors"),
+    "leg0": ("Koyu yeşil: USER_VERIFIED (elle doğrulandı)", "Dark green: USER_VERIFIED (edited by you)"),
+    "leg1": ("Açık yeşil: OSM_REAL (OSM yükseklik/kat)", "Light green: OSM_REAL (OSM height/levels)"),
+    "leg2": ("Mavi: SAT_GHSL_DSM (DSM/GHSL rasteri)", "Blue: SAT_GHSL_DSM (DSM/GHSL raster)"),
+    "leg3": ("Turuncu: URBAN_EST (kentsel tahmin)", "Orange: URBAN_EST (urban estimate)"),
+    "leg4": ("Gri: DEFAULT_6M / MANUAL", "Grey: DEFAULT_6M / MANUAL"),
     "glbok": ("GLB kaydedildi (%d nesne): %s", "GLB saved (%d objects): %s"),
 }
 
@@ -158,6 +170,27 @@ def _bump(nt, bsdf, height, strength):
     nt.links.new(bn.outputs["Normal"], bsdf.inputs["Normal"])
 
 
+def _add_verify(nt, bsdf):
+    """SP_BASE -> Mix(fac = SP_VERIFY 0/1, B = SP_SourceColor attribute) -> Base Color. Off = pure PBR."""
+    base = nt.nodes.get("SP_BASE")
+    at = nt.nodes.new("ShaderNodeAttribute")
+    at.attribute_type, at.attribute_name, at.name = 'GEOMETRY', "SP_SourceColor", "SP_VER_ATTR"
+    val = nt.nodes.new("ShaderNodeValue")
+    val.name = "SP_VERIFY"
+    val.outputs[0].default_value = 0.0
+    mix = _mix(nt, val.outputs[0], base.outputs[2], at.outputs["Color"])
+    mix.name = "SP_VER_MIX"
+    nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
+
+
+def _apply_verify(on):
+    for mat in bpy.data.materials:
+        if mat.use_nodes and mat.node_tree is not None:
+            n = mat.node_tree.nodes.get("SP_VERIFY")
+            if n is not None and n.type == 'VALUE':
+                n.outputs[0].default_value = 1.0 if on else 0.0
+
+
 def _pbr(name):
     """Procedural D5_* material (created once, found by node type, no image textures)."""
     mat = bpy.data.materials.get(name)
@@ -227,6 +260,8 @@ def _pbr(name):
         noise.inputs["Scale"].default_value = 0.6
         nt.links.new(obj, noise.inputs["Vector"])
         _bump(nt, b, noise.outputs["Fac"], 0.08)
+    if name in VERIFY_MATS:
+        _add_verify(nt, b)
     mat.diffuse_color = col + (1.0,)
     return mat
 
@@ -668,11 +703,13 @@ def _build_layer(meta, feats, coll, sc):
         if want and len(feats) > MAX_FACADE_BUILDINGS:
             _state["warn"], want = tr("skip"), False
         party = _party_edges(rl) if want else None
+        col_layer = bm_main.loops.layers.float_color.new("SP_SourceColor")
         for i, f in enumerate(feats):
             try:
                 rings = rl[i]
                 if not rings:
                     continue
+                n0 = len(bm_main.faces)
                 shape, rh, wall = _roof_params(f, rings)
                 bz, skirt = f.get("base_z", 0.0), f.get("skirt_depth", 0.0)
                 mat = M_BRICK if "brick" in str(f.get("material") or "").lower() else M_PLASTER
@@ -680,6 +717,11 @@ def _build_layer(meta, feats, coll, sc):
                             (shape, rh, M_TILES if shape != "flat" else M_CONC))
                 if want:
                     _facade(bm_main, rings, bz, wall, party[i])
+                bm_main.faces.ensure_lookup_table()
+                col = SRC_COLORS.get(f.get("height_src") or "OSM_REAL", SRC_COLORS["DEFAULT_6M"])
+                for fc in bm_main.faces[n0:]:
+                    for lp in fc.loops:
+                        lp[col_layer] = col
                 if f.get("name") and _state["labels"] < MAX_LABELS:
                     cx = sum(p[0] for p in rings[0]) / len(rings[0])
                     cy = sum(p[1] for p in rings[0]) / len(rings[0])
@@ -795,6 +837,7 @@ def do_import(focus=False):
         for layer in layers:
             objs += _build_layer(layer["meta"], layer["features"], coll, bpy.context.scene)
         _set_clip_end(meta)
+        _apply_verify(bool(getattr(bpy.context.scene, "sp_verify", False)))
         update_sun(bpy.context.scene)
         if focus:
             _focus(objs)
@@ -806,7 +849,7 @@ def do_import(focus=False):
 # --------------------------------------------------------------------- sun
 def tz_for(lat, lon):
     """UTC offset (h): Turkey (UTC+3 all year) else the nominal 15-degree zone."""
-    return 3.0 if (35.5 <= lat <= 42.5 and lon >= 26.0) else float(round(lon / 15.0))
+    return 3.0 if (35.5 <= lat <= 42.5 and 26.0 <= lon <= 45.0) else float(round(lon / 15.0))
 
 
 assert (tz_for(38.4317, 27.1362), tz_for(52.5, 13.4), tz_for(51.5, -0.1)) == (3.0, 1.0, 0.0)  # Izmir, Berlin, London
@@ -885,8 +928,10 @@ def _set_floor_lines(mat, on):
     bsdf, base = _bsdf(nt), nt.nodes.get("SP_BASE")
     if base is None:
         return
+    ver = nt.nodes.get("SP_VER_MIX")  # keep the verify switch as the last node before the shader
+    dst = ver.inputs[6] if ver is not None else bsdf.inputs["Base Color"]
     if not on:
-        nt.links.new(base.outputs[2], bsdf.inputs["Base Color"])
+        nt.links.new(base.outputs[2], dst)
         return
     tc = nt.nodes.new("ShaderNodeAttribute")  # per-vertex height above each building's ground level
     tc.attribute_type, tc.attribute_name = 'GEOMETRY', "sp_rel_z"
@@ -909,7 +954,7 @@ def _set_floor_lines(mat, on):
     nt.links.new(mod.outputs[0], lt.inputs[0])
     nt.links.new(lt.outputs[0], mix.inputs[0])
     nt.links.new(base.outputs[2], mix.inputs[6])
-    nt.links.new(mix.outputs[2], bsdf.inputs["Base Color"])
+    nt.links.new(mix.outputs[2], dst)
 
 
 # ---------------------------------------------------------------- operators
@@ -987,6 +1032,15 @@ class SP_OT_floor_lines(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class SP_OT_verify(bpy.types.Operator):
+    bl_idname = "spatialpulse.verify_colors"
+    bl_label = "Verify Source Colors"
+
+    def execute(self, context):
+        context.scene.sp_verify = not context.scene.sp_verify
+        return {'FINISHED'}
+
+
 class SP_OT_export_glb(bpy.types.Operator):
     bl_idname = "spatialpulse.export_glb"
     bl_label = "Export D5 Ready .glb"
@@ -997,22 +1051,29 @@ class SP_OT_export_glb(bpy.types.Operator):
         if coll is None or not coll.objects:
             self.report({'WARNING'}, tr("nothing"))
             return {'CANCELLED'}
-        path = self.filepath or default_glb_path()
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        for o in context.view_layer.objects:
-            o.select_set(False)
-        n = 0
-        for o in coll.all_objects:
-            if not o.hide_viewport and o.name in context.view_layer.objects:
-                o.select_set(True)
-                n += 1
+        was_verified = context.scene.sp_verify
         try:
-            bpy.ops.export_scene.gltf(filepath=path, export_format='GLB', use_selection=True, export_apply=True)
+            context.scene.sp_verify = False  # safety lock: D5 file must carry the pure 14 PBR materials
+            _apply_verify(False)
+            path = self.filepath or default_glb_path()
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            for o in context.view_layer.objects:
+                o.select_set(False)
+            n = 0
+            for o in coll.all_objects:
+                if not o.hide_viewport and o.name in context.view_layer.objects:
+                    o.select_set(True)
+                    n += 1
+            bpy.ops.export_scene.gltf(filepath=path, export_format='GLB', use_selection=True, export_apply=True,
+                                      export_vertex_color='NONE')
+            self.report({'INFO'}, tr("glbok") % (n, path))
+            return {'FINISHED'}
         except Exception as exc:
             self.report({'ERROR'}, tr("glbfail") % exc)
             return {'CANCELLED'}
-        self.report({'INFO'}, tr("glbok") % (n, path))
-        return {'FINISHED'}
+        finally:
+            context.scene.sp_verify = was_verified
+            _apply_verify(was_verified)
 
 
 class SP_OT_clay(bpy.types.Operator):
@@ -1086,6 +1147,10 @@ class SP_PT_panel(bpy.types.Panel):
         box.label(text=tr("reimport"))
         box.prop(sc, "sp_labels", text=tr("labels"), toggle=True)
         box.operator("spatialpulse.export_glb", text=tr("glb"), icon='EXPORT')
+        box = lo.box()
+        box.operator("spatialpulse.verify_colors", text=tr("verify"), icon='COLOR', depress=sc.sp_verify)
+        for i in range(len(LEGEND)):
+            box.prop(sc, "sp_leg%d" % i, text=tr("leg%d" % i))
 
 
 # ------------------------------------------------------------- live watcher
@@ -1132,9 +1197,9 @@ def _on_load(_dummy=None):
         _start_timer()
 
 
-classes = (SP_OT_import, SP_OT_clear, SP_OT_season, SP_OT_golden, SP_OT_floor_lines, SP_OT_export_glb, SP_OT_clay,
+classes = (SP_OT_import, SP_OT_clear, SP_OT_season, SP_OT_golden, SP_OT_floor_lines, SP_OT_export_glb, SP_OT_verify, SP_OT_clay,
            SP_PT_panel)
-_PROPS = ("sp_auto_sync", "sp_hour", "sp_minute", "sp_doy", "sp_lang", "sp_facades", "sp_labels")
+_PROPS = ("sp_auto_sync", "sp_hour", "sp_minute", "sp_doy", "sp_lang", "sp_facades", "sp_labels", "sp_verify") + tuple("sp_leg%d" % i for i in range(len(LEGEND)))
 
 
 def register():
@@ -1150,6 +1215,11 @@ def register():
                                              default="TR")
     bpy.types.Scene.sp_facades = P.BoolProperty(name="Facades", default=True)
     bpy.types.Scene.sp_labels = P.BoolProperty(name="Labels", default=False, update=_labels_cb)
+    bpy.types.Scene.sp_verify = P.BoolProperty(name="Verify Source Colors", default=False,
+                                               update=lambda self, ctx: _apply_verify(self.sp_verify))
+    for i, k in enumerate(LEGEND):  # colour swatches for the live legend
+        setattr(bpy.types.Scene, "sp_leg%d" % i, P.FloatVectorProperty(name=k, subtype='COLOR', size=3, min=0.0, max=1.0,
+                                                                       default=SRC_COLORS[k][:3]))
     if _on_load not in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.append(_on_load)
 

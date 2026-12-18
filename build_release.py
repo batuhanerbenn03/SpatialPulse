@@ -49,6 +49,14 @@ def main():
                 full = os.path.join(base, fn)
                 z.write(full, os.path.relpath(full, ROOT).replace(os.sep, "/"))
     print("Built", out)
+    with zipfile.ZipFile(out) as z:
+        names = sorted(z.namelist())
+    expected = sorted("spatialpulse_qgis/" + f for f in os.listdir(PLUGIN) if f != "__pycache__")
+    for n in names:
+        print("  ", n)
+    assert "spatialpulse_qgis/fetchers.py" in names, "fetchers.py missing from the zip"
+    assert names == expected, "zip does not match the plugin folder: %s vs %s" % (names, expected)
+    print("Zip OK: %d files incl. fetchers.py" % len(names))
 
 
 if __name__ == "__main__":

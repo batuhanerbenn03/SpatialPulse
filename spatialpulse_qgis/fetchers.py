@@ -2,8 +2,10 @@
 """SpatialPulse network + raster helpers (GPL-2.0). Standard library only, NO qgis imports (unit-testable)."""
 import array
 import concurrent.futures
+import http.client
 import json
 import math
+import ssl
 import struct
 import sys
 import time
@@ -28,10 +30,63 @@ class FetchError(Exception):
     pass
 
 
-def http_get(url, data=None, timeout=40):
-    req = urllib.request.Request(url, data=data, headers={"User-Agent": UA, "Accept": "*/*"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        return r.read()
+OVERPASS_TIMEOUT, TILE_TIMEOUT = 20, 10
+RETRY_STATUS = (429, 502, 503, 504)  # overloaded/rate-limited: go to the next mirror immediately, no sleep
+NOTES = []  # visible warnings (e.g. SSL fallback) for the plugin to show in the message bar
+
+
+def _open(req, timeout, context=None):
+    return urllib.request.urlopen(req, timeout=timeout, context=context)
+
+
+def _is_cert_error(exc):
+    return isinstance(exc, ssl.SSLCertVerificationError) or isinstance(getattr(exc, "reason", None),
+                                                                      ssl.SSLCertVerificationError)
+
+
+def _http_fetch(url, data=None, timeout=OVERPASS_TIMEOUT, mirrors=None, log=None, validate=None, progress=None):
+    """The single entry point for every cloud call. Tries `mirrors` (or [url]) in order and returns the body bytes.
+    Generic User-Agent only. Verified TLS first; ONLY after an ssl.SSLCertVerificationError one retry with an
+    unverified context (read-only public data, never credentials) plus a visible warning. HTTP 429/502/503/504 and
+    every other network error -> next mirror at once. Raises FetchError only (never a raw network exception)."""
+    errs = []
+    for u in (list(mirrors) if mirrors else [url]):
+        if progress:
+            progress()
+        try:
+            req = urllib.request.Request(u, data=data, headers={"User-Agent": UA, "Accept": "*/*"})
+        except ValueError as exc:
+            errs.append("%s: %s" % (u, exc))
+            continue
+        for ctx in (None, "unverified"):
+            try:
+                if ctx is None:
+                    resp = _open(req, timeout)
+                else:
+                    resp = _open(req, timeout, ssl._create_unverified_context())
+                with resp:
+                    raw = resp.read()
+                bad = validate(raw) if validate else None
+                if bad:
+                    errs.append("%s: %s" % (u, bad))
+                    break
+                return raw
+            except urllib.error.HTTPError as exc:
+                errs.append("%s: HTTP %d%s" % (u, exc.code, " (busy, next mirror)" if exc.code in RETRY_STATUS else ""))
+                break
+            except (OSError, urllib.error.URLError, http.client.HTTPException, ValueError) as exc:
+                if ctx is None and _is_cert_error(exc):
+                    note = "WARNING: TLS certificate check failed for %s - retrying once WITHOUT verification " \
+                           "(public read-only data)" % u.split("/")[2]
+                    NOTES.append(note)
+                    if log:
+                        log(note)
+                    continue
+                errs.append("%s: %s" % (u, exc))
+                break
+        if log and errs:
+            log(errs[-1])
+    raise FetchError("; ".join(errs[-4:]) or "no target")
 
 
 # ---------------------------------------------------------------- Overpass
@@ -60,28 +115,23 @@ def build_query(bbox, kinds, timeout=40):
     return "[out:json][timeout:%d];(%s);out tags geom;" % (timeout, "".join(q))
 
 
-def fetch_overpass(query, mirrors=OVERPASS_MIRRORS, rounds=2, timeout=20, log=None, progress=None):
-    """POST the query to each mirror in order; exponential backoff between full rounds."""
+def _overpass_bad(raw):
+    try:
+        js = json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return "not JSON"
+    rem = str(js.get("remark", "")).lower()
+    if "elements" not in js or "runtime error" in rem or "timed out" in rem:
+        return js.get("remark", "no elements")
+    return None
+
+
+def fetch_overpass(query, mirrors=OVERPASS_MIRRORS, timeout=OVERPASS_TIMEOUT, log=None, progress=None):
+    """POST the query to each mirror in order (immediate failover, no sleeping) -> parsed JSON."""
     body = urllib.parse.urlencode({"data": query}).encode("utf-8")
-    errs = []
-    for rnd in range(rounds):
-        for m in mirrors:
-            if progress:
-                progress()
-            try:
-                raw = http_get(m, data=body, timeout=timeout)
-                js = json.loads(raw.decode("utf-8"))
-                rem = str(js.get("remark", "")).lower()
-                if "elements" in js and "runtime error" not in rem and "timed out" not in rem:
-                    return js
-                errs.append("%s: %s" % (m, js.get("remark", "no elements")))
-            except (urllib.error.URLError, OSError, ValueError) as exc:
-                errs.append("%s: %s" % (m, exc))
-            if log:
-                log(errs[-1])
-        if rnd < rounds - 1:
-            time.sleep(2.0 * (2 ** rnd))
-    raise FetchError("All Overpass mirrors failed: " + " | ".join(errs[-4:]))
+    raw = _http_fetch(None, data=body, timeout=timeout, mirrors=mirrors, log=log, validate=_overpass_bad,
+                      progress=progress)
+    return json.loads(raw.decode("utf-8"))
 
 
 def _num(v):
@@ -89,8 +139,9 @@ def _num(v):
         return None
     try:
         s = str(v).lower().replace("m", "").replace(",", ".").strip().split(";")[0]
-        return float(s)
-    except ValueError:
+        n = float(s)
+        return n if math.isfinite(n) and 0 < n <= 1000 else None
+    except (TypeError, ValueError):
         return None
 
 
@@ -294,10 +345,11 @@ def fetch_terrarium(bbox, zmax=14, max_tiles=4, log=None, progress=None):
     got = 0
 
     def get_tile(url):  # worker thread: network + decode only, never touches Qt or the callbacks
-        tw, th, ch, rows = decode_png(http_get(url, timeout=20))
+        tw, th, ch, rows = decode_png(_http_fetch(url, timeout=TILE_TIMEOUT, log=log))
         return th, terrarium_decode_rows(rows, ch)
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as ex:
+    ex = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    try:
         jobs = [(tx, ty, ex.submit(get_tile, TERRARIUM_URL.format(z=z, x=tx, y=ty)))
                 for ty in range(y0, y1 + 1) for tx in range(x0, x1 + 1)]
         while progress:  # keep the GUI alive: pump events every 0.2 s from the calling thread while workers download
@@ -307,13 +359,19 @@ def fetch_terrarium(bbox, zmax=14, max_tiles=4, log=None, progress=None):
         for tx, ty, fut in jobs:  # mosaic assembled in submit order
             try:
                 th, el = fut.result()
-            except (urllib.error.URLError, OSError, ValueError, zlib.error, KeyError, IndexError) as exc:
+            except (FetchError, urllib.error.URLError, OSError, ValueError, zlib.error, KeyError, IndexError,
+                    TypeError, struct.error) as exc:
                 if log:
                     log("tile %d/%d/%d: %s" % (z, tx, ty, exc))
                 continue
             got += 1
             for r in range(th):
                 grid[(ty - y0) * 256 + r][(tx - x0) * 256:(tx - x0) * 256 + len(el[r])] = el[r]
+    except BaseException:
+        ex.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        ex.shutdown(wait=True)
     if not got:
         raise FetchError("No Terrarium tile could be downloaded")
     a = tile_bounds_merc(x0, y1, z)
@@ -363,3 +421,101 @@ def write_geotiff(path, width, height, rows, merc_bounds):
     with open(path, "wb") as f:
         f.write(b"II*\x00" + struct.pack("<I", 8) + ifd + blob + img)
     return path
+
+
+# ------------------------------------------------- height-source pure helpers
+HEIGHT_SRC = ("USER_VERIFIED", "OSM_REAL", "SAT_GHSL_DSM", "URBAN_EST", "DEFAULT_6M", "MANUAL")
+HEIGHT_EDIT_FIELDS = ("height", "yukseklik", "h")
+FLOOR_EDIT_FIELDS = ("building_levels", "kat", "kat_adedi", "floors", "levels")
+ROAD_BONUS = {"motorway": 6.0, "trunk": 6.0, "primary": 6.0, "secondary": 4.0, "tertiary": 2.0, "unclassified": 0.0,
+              "residential": 0.0, "living_street": -1.0, "service": -3.0, "footway": -3.0, "path": -3.0,
+              "pedestrian": -2.0, "track": -3.0}
+
+
+def lonlat_to_utm(lon, lat, zone=None):
+    """WGS84 -> UTM metres (Snyder series). Returns (easting, northing, zone)."""
+    a, f, k0 = 6378137.0, 1 / 298.257223563, 0.9996
+    e2 = f * (2 - f)
+    ep2 = e2 / (1 - e2)
+    zone = zone or max(1, min(60, int((lon + 180.0) // 6.0) + 1))
+    phi, lam = math.radians(lat), math.radians(lon) - math.radians((zone - 1) * 6 - 180 + 3)
+    s, c, t = math.sin(phi), math.cos(phi), math.tan(phi)
+    n = a / math.sqrt(1 - e2 * s * s)
+    T, C, A = t * t, ep2 * c * c, c * lam
+    m = a * ((1 - e2 / 4 - 3 * e2 ** 2 / 64 - 5 * e2 ** 3 / 256) * phi
+             - (3 * e2 / 8 + 3 * e2 ** 2 / 32 + 45 * e2 ** 3 / 1024) * math.sin(2 * phi)
+             + (15 * e2 ** 2 / 256 + 45 * e2 ** 3 / 1024) * math.sin(4 * phi) - 35 * e2 ** 3 / 3072 * math.sin(6 * phi))
+    x = k0 * n * (A + (1 - T + C) * A ** 3 / 6 + (5 - 18 * T + T * T + 72 * C - 58 * ep2) * A ** 5 / 120) + 500000.0
+    y = k0 * (m + n * t * (A * A / 2 + (5 - T + 9 * C + 4 * C * C) * A ** 4 / 24
+                           + (61 - 58 * T + T * T + 600 * C - 330 * ep2) * A ** 6 / 720))
+    return x, (y + 1e7 if lat < 0 else y), zone
+
+
+def _shoelace(pts):
+    return abs(0.5 * sum(pts[i][0] * pts[(i + 1) % len(pts)][1] - pts[(i + 1) % len(pts)][0] * pts[i][1]
+                         for i in range(len(pts))))
+
+
+def ring_area_m2(ring_lonlat):
+    """True area in m2: project to metric UTM first (never shoelace on degrees)."""
+    zone = lonlat_to_utm(ring_lonlat[0][0], ring_lonlat[0][1])[2]
+    return _shoelace([lonlat_to_utm(x, y, zone)[:2] for x, y in ring_lonlat])
+
+
+def _seg_dist(px, py, a, b):
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    d2 = dx * dx + dy * dy
+    t = 0.0 if d2 == 0 else max(0.0, min(1.0, ((px - a[0]) * dx + (py - a[1]) * dy) / d2))
+    return math.hypot(px - a[0] - t * dx, py - a[1] - t * dy)
+
+
+def nearest_road_class(x, y, segs, radius=30.0):
+    """segs = [(highway, [(x,y),...])] in metres. Class of the nearest road within `radius` m, else None."""
+    best, cls = radius, None
+    for hw, pts in segs:
+        for a, b in zip(pts, pts[1:]):
+            d = _seg_dist(x, y, a, b)
+            if d <= best:
+                best, cls = d, hw
+    return cls
+
+
+def urban_estimate(area_m2, road_class):
+    """Plausible urban height 6..24 m from true footprint area (m2) and the neighbouring road class."""
+    base = 6.0 if area_m2 < 40 else 9.0 if area_m2 < 120 else 12.0 if area_m2 < 300 else 15.0 if area_m2 < 800 else 18.0
+    return max(6.0, min(24.0, base + ROAD_BONUS.get(road_class, 0.0)))
+
+
+def decide_height(osm_height, osm_levels, mode, manual_floors=5, dsm_height=None, area_m2=0.0, road_class=None):
+    """-> (height_m or None, height_src). height None = 'derive from the OSM attributes' (levels roof-on-top)."""
+    osm_height = _num(osm_height)
+    if osm_height is not None:
+        return osm_height, "OSM_REAL"
+    if osm_levels is not None:
+        return None, "OSM_REAL"
+    if mode == 2:
+        return 6.0, "DEFAULT_6M"
+    if mode == 3:
+        return manual_floors * 3.0, "MANUAL"
+    if dsm_height is not None and 2.0 <= dsm_height <= 300.0:
+        return float(dsm_height), "SAT_GHSL_DSM"
+    return urban_estimate(area_m2, road_class), "URBAN_EST"
+
+
+def decide_shape_src(roof_shape, height_src):
+    if roof_shape:
+        return "OSM_ROOF"
+    return "FOOTPRINT_EST" if height_src in ("URBAN_EST", "SAT_GHSL_DSM") else "FLAT_DEFAULT"
+
+
+def skirt_for(zs, skirt):
+    """Buildings whose footprint touches coastal levels (DEM z <= 0.3 m) get a skirt of at least 1.5 m."""
+    return max(skirt, 1.5) if zs and min(zs) <= 0.3 else skirt
+
+
+def should_mark_verified(changed_names, current_src, locked):
+    """Live-edit rule: a committed height/floors edit (not made by the plugin itself) -> USER_VERIFIED."""
+    if locked or current_src == "USER_VERIFIED":
+        return False
+    names = {str(n).lower() for n in changed_names}
+    return bool(names & set(HEIGHT_EDIT_FIELDS + FLOOR_EDIT_FIELDS))

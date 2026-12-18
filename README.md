@@ -4,7 +4,7 @@
 ![Blender 5.3](https://img.shields.io/badge/Blender-5.3-F5792A?logo=blender&logoColor=white)
 ![License GPL-2.0](https://img.shields.io/badge/License-GPL--2.0-blue)
 ![Dependencies 0](https://img.shields.io/badge/dependencies-0-brightgreen)
-![Version 3.2.0](https://img.shields.io/badge/version-3.2.0-informational)
+![Version 3.4.0](https://img.shields.io/badge/version-3.4.0-informational)
 
 Download real-world data (OpenStreetMap + AWS Terrarium DEM) or use your own QGIS layers and send them to Blender in **true metric scale**, live: roofs, windows, balconies, roads with sidewalks / medians / markings / zebra crossings, street lamps, trees, water, D5-ready PBR materials and `.glb` export.
 Pure Python standard library + PyQGIS + `bpy`/`bmesh`. No `pip`, no numpy, no shapely.
@@ -44,6 +44,27 @@ Build the QGIS repository package: `python build_release.py` → `spatialpulse_q
 1. Zoom the QGIS canvas to your area (max ~0.03° ≈ 3 km, larger areas ask for confirmation).
 2. **1. Fetch Real World Data** → tick buildings / roads / trees / parks / water / DEM → OK. Layers `SP_Buildings`, `SP_Roads`, `SP_Trees`, `SP_Parks`, `SP_Water` and the raster `SP_Auto_DEM` are added.
 3. **2. Send to Blender** (all visible `SP_*` layers at once) → in Blender **Import from QGIS** (or **Auto-Sync**).
+
+**Height sources (v3.4).** The fetch dialog has a *Height Source* selector. Every building gets `height_src`
+(`OSM_REAL` = OSM `height` or `building:levels` x 3 m, `SAT_GHSL_DSM`, `URBAN_EST`, `DEFAULT_6M`, `MANUAL`,
+`USER_VERIFIED`) and `shape_src` (`OSM_ROOF`, `FOOTPRINT_EST`, `FLAT_DEFAULT`).
+1. *Auto (recommended):* missing heights are read from a **local** raster layer in your project whose name contains `dsm`,
+   `ghsl` or `built_h` (read at `pointOnSurface()`; a DSM is reduced by the terrain), else estimated (`URBAN_EST`, 6-24 m)
+   from the true footprint area (computed in metric UTM, never degrees) and the class of the nearest road within 30 m.
+2. *Raw OSM:* missing heights are a fixed 6 m. 3. *Manual:* 1-30 floors x 3 m.
+**No cloud GHSL/JRC point lookup is implemented**: GHSL built-height is only published as large 100 m Mollweide GeoTIFF
+tiles (no point-query REST that the standard library can use), so the local raster path plus the `URBAN_EST` fallback is
+what exists. Editing a building's height/floors with **Live Edit Sync** on sets its `height_src` to `USER_VERIFIED`.
+Buildings on coastal levels (DEM z <= 0.3 m) keep a skirt of at least 1.5 m.
+
+**Verify Source Colors (Blender):** a panel toggle tints buildings by `height_src` (dark green `USER_VERIFIED`, light green
+`OSM_REAL`, blue `SAT_GHSL_DSM`, orange `URBAN_EST`, grey `DEFAULT_6M`/`MANUAL`) without touching the 14 PBR materials;
+the legend is shown in the panel. `Export D5 Ready .glb` switches it off before export and restores Verify Source Colors
+to its previous state afterwards.
+
+**Network layer:** one `_http_fetch` serves Overpass (20 s), Terrarium tiles (10 s) with a generic User-Agent; HTTP
+429/502/503/504 and any network error move straight to the next mirror; a TLS certificate failure is retried once without
+verification with a visible warning (public read-only data only). Errors are reported in the message bar, never raised.
 
 **Data sources (honest note):** buildings (`building` + `building:part`), roads, trees, parks and water all come from **OpenStreetMap via Overpass** (mirrors tried in order: overpass-api.de, overpass.openstreetmap.fr, overpass.private.coffee, overpass.kumi.systems; exponential backoff). Esri/Microsoft and Overture footprints are **not** used: Esri's building service is US-only and Overture is GeoParquet-only (not readable with the standard library). Elevation: AWS Terrarium tiles (`https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png`), decoded and written as a GeoTIFF with the standard library only. OSM data © OpenStreetMap contributors (ODbL).
 

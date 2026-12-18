@@ -19,7 +19,8 @@ from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QSize, Qt, QTimer
 from qgis.PyQt.QtGui import QColor, QIcon, QImage, QPainter
 from qgis.PyQt.QtWidgets import (
-    QApplication, QCheckBox, QDialog, QDialogButtonBox, QLabel, QMessageBox, QVBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QLabel, QMessageBox, QProgressDialog, QSpinBox,
+    QVBoxLayout,
 )
 
 from . import fetchers
@@ -54,7 +55,8 @@ SKIP_HW = ("proposed", "construction", "razed", "abandoned", "corridor", "elevat
 LAMP_STEP, MAX_DASH, MAX_LAMP, MAX_ZEBRA, TILE_M = 35.0, 6000, 800, 400, 150.0
 FIELDS = {
     "buildings": "height:double&field=building_levels:double&field=roof_shape:string&field=roof_height:double"
-                 "&field=material:string&field=name:string&field=building:string&field=is_part:integer",
+                 "&field=material:string&field=name:string&field=building:string&field=is_part:integer"
+                 "&field=height_src:string&field=shape_src:string",
     "roads": "highway:string&field=lanes:double&field=width:double&field=oneway:string&field=name:string"
              "&field=surface:string&field=tunnel:string",
     "trees": "leaf_type:string&field=genus:string&field=species:string&field=height:double",
@@ -190,6 +192,18 @@ class FetchDialog(QDialog):
             cb.setChecked(True)
             lay.addWidget(cb)
             self.boxes[key] = cb
+        lay.addWidget(QLabel("Yükseklik Modu / Height Source"))
+        self.combo = QComboBox()
+        self.combo.addItems(["Otomatik Uydu (GHSL/DSM) + Kentsel Analiz (Önerilen)",
+                             "Sadece Ham OSM Verisi (Eksikler Sabit 6m)", "Manuel Kat Sayısı Gir"])
+        self.spin = QSpinBox()
+        self.spin.setRange(1, 30)
+        self.spin.setValue(5)
+        self.spin.setSuffix(" kat / floors")
+        self.spin.setEnabled(False)
+        self.combo.currentIndexChanged.connect(lambda i: self.spin.setEnabled(i == 2))
+        lay.addWidget(self.combo)
+        lay.addWidget(self.spin)
         bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
@@ -197,6 +211,16 @@ class FetchDialog(QDialog):
 
     def selected(self):
         return [k for k, cb in self.boxes.items() if cb.isChecked()]
+
+    def mode(self):  # 1 auto (DSM/GHSL + urban estimate), 2 raw OSM (6 m), 3 manual floors
+        return self.combo.currentIndex() + 1
+
+    def floors(self):
+        return self.spin.value()
+
+
+class _Cancelled(Exception):
+    pass
 
 
 class SpatialPulsePlugin:
@@ -211,6 +235,8 @@ class SpatialPulsePlugin:
         self._debounce.setSingleShot(True)
         self._debounce.setInterval(400)
         self._debounce.timeout.connect(self._live_export)
+        self._is_updating_src = False  # lock: our own height_src write must not re-trigger the loop
+        self._attr_sig = None
         self.reset_anchor()
 
     # ------------------------------------------------------------------ UI
@@ -294,10 +320,19 @@ class SpatialPulsePlugin:
                     sig.connect(self._on_commit)
                     sigs.append(sig)
             self._live_layer, self._live_signals = layer, sigs
+            self._attr_sig = getattr(layer, "committedAttributeValuesChanges", None)
+            if self._attr_sig is not None:
+                self._attr_sig.connect(self._on_attr_changes)
 
     def _unbind_live(self):
         self._debounce.stop()
         layer = self._live_layer
+        if self._attr_sig is not None and layer is not None and not sip.isdeleted(layer):
+            try:
+                self._attr_sig.disconnect(self._on_attr_changes)
+            except (TypeError, RuntimeError):
+                pass
+        self._attr_sig = None
         if layer is not None and not sip.isdeleted(layer):
             for sig in self._live_signals:
                 try:
@@ -307,7 +342,44 @@ class SpatialPulsePlugin:
         self._live_layer, self._live_signals = None, []
 
     def _on_commit(self, *args):
-        self._debounce.start()
+        if not self._is_updating_src:
+            self._debounce.start()
+
+    def _on_attr_changes(self, layer_id, changes):
+        """A committed height/floors edit marks that building height_src=USER_VERIFIED (lock-guarded)."""
+        layer = self._live_layer
+        if self._is_updating_src or layer is None or sip.isdeleted(layer) or layer.id() != layer_id:
+            return
+        fmap = self._field_map(layer)
+        fields = layer.fields()
+        si, hi = fields.indexOf(fmap.get("height_src", "")), fields.indexOf(fmap.get("height", ""))
+        if si < 0:
+            return
+        upd = {}
+        for fid, vals in changes.items():
+            names = [fields.at(i).name() for i in vals]
+            cur = _str(layer.getFeature(fid), fmap, "height_src")
+            if fetchers.should_mark_verified(names, cur, False):
+                u = {si: "USER_VERIFIED"}
+                low = {n.lower() for n in names}
+                if hi >= 0 and low & set(fetchers.FLOOR_EDIT_FIELDS) and not low & set(fetchers.HEIGHT_EDIT_FIELDS):
+                    for i, value in vals.items():
+                        if fields.at(i).name().lower() in fetchers.FLOOR_EDIT_FIELDS:
+                            floor_count = fetchers._num(value)
+                            if floor_count is not None:
+                                u[hi] = floor_count * 3.0
+                            break
+                upd[fid] = u
+        if upd:
+            self._is_updating_src = True
+            try:
+                layer.dataProvider().changeAttributeValues(upd)
+                layer.triggerRepaint()
+            except Exception as exc:
+                self._msg("Could not mark USER_VERIFIED: %s" % exc, Qgis.MessageLevel.Warning)
+            finally:
+                self._is_updating_src = False
+            self._debounce.start()
 
     def _live_export(self):
         layer = self._live_layer
@@ -354,6 +426,80 @@ class SpatialPulsePlugin:
         lyr.updateExtents()
         return lyr
 
+    def _find_dsm(self):
+        """Visible single-band raster named *dsm* / *ghsl* / *built_h*: (layer, wgs->layer xf, is_dsm, (dem, xf)|None)."""
+        proj, root = QgsProject.instance(), QgsProject.instance().layerTreeRoot()
+        wgs = QgsCoordinateReferenceSystem("EPSG:4326")
+        for lyr in proj.mapLayers().values():
+            nm = lyr.name().lower()
+            if (isinstance(lyr, QgsRasterLayer) and lyr.isValid() and lyr.bandCount() == 1 and lyr.name() != "SP_Auto_DEM"
+                    and any(w in nm for w in ("dsm", "ghsl", "built_h", "building_height"))):
+                node = root.findLayer(lyr.id())
+                if node is not None and node.isVisible():
+                    dem = proj.mapLayersByName("SP_Auto_DEM")
+                    dem = (dem[0], QgsCoordinateTransform(wgs, dem[0].crs(), proj)) if dem else None
+                    return lyr, QgsCoordinateTransform(wgs, lyr.crs(), proj), "dsm" in nm, dem
+        return None
+
+    @staticmethod
+    def _sample_dsm(dsm, pt):
+        lyr, xf, is_dsm, dem = dsm
+
+        def val(layer, tr):
+            try:
+                q = tr.transform(pt)
+            except Exception:
+                return None
+            if not layer.extent().contains(q):
+                return None
+            v, ok = layer.dataProvider().sample(q, 1)
+            if not ok or v is None or math.isnan(float(v)) or float(v) < -500:
+                return None
+            return float(v)
+
+        v = val(lyr, xf)
+        if v is not None and is_dsm and dem is not None:  # DSM is a surface level: height = DSM - terrain
+            d = val(dem[0], dem[1])
+            v = None if d is None else v - d
+        return v
+
+    def _estimate_heights(self, items, roads, mode, floors, bbox, step):
+        """height + height_src + shape_src per OSM building (area in metric UTM, never degrees)."""
+        wgs, proj = QgsCoordinateReferenceSystem("EPSG:4326"), QgsProject.instance()
+        utm = utm_crs_for((bbox[1] + bbox[3]) / 2, (bbox[0] + bbox[2]) / 2)
+        to_utm = QgsCoordinateTransform(wgs, utm, proj)
+        segs, dsm, counts = [], None, {}
+        if mode == 1:
+            for r in roads:
+                pts = [to_utm.transform(QgsPointXY(x, y)) for x, y in r["coords"]]
+                segs.append((r["props"].get("highway"), [(p.x(), p.y()) for p in pts]))
+            dsm = self._find_dsm()
+        for i, it in enumerate(items):
+            if i % 25 == 0:
+                step(None, 0)
+            p = it["props"]
+            area, dsm_h, rc = 0.0, None, None
+            if mode == 1 and not p.get("height") and not p.get("building_levels"):
+                g = QgsGeometry.fromPolygonXY([[QgsPointXY(x, y) for x, y in rg + [rg[0]]] for rg in it["coords"]]).makeValid()
+                pt = g.pointOnSurface()
+                if pt is None or pt.isNull() or pt.isEmpty():
+                    pt = g.centroid()
+                pxy = pt.asPoint()
+                if dsm is not None:
+                    dsm_h = self._sample_dsm(dsm, pxy)
+                gu = QgsGeometry(g)
+                gu.transform(to_utm)
+                area = gu.area()
+                pu = to_utm.transform(pxy)
+                rc = fetchers.nearest_road_class(pu.x(), pu.y(), segs)
+            h, src = fetchers.decide_height(p.get("height"), p.get("building_levels"), mode, floors, dsm_h, area, rc)
+            if h is not None:
+                p["height"] = h
+            p["height_src"] = src
+            p["shape_src"] = fetchers.decide_shape_src(p.get("roof_shape"), src)
+            counts[src] = counts.get(src, 0) + 1
+        return counts
+
     def fetch_real_world(self):
         """Toolbar 1: download OSM (Overpass) + AWS Terrarium DEM for the canvas extent into SP_* layers."""
         dlg = FetchDialog(self.iface.mainWindow())
@@ -362,6 +508,7 @@ class SpatialPulsePlugin:
         want = dlg.selected()
         if not want:
             return False
+        mode, floors = dlg.mode(), dlg.floors()
         w, s, e, n = bbox = self._canvas_bbox()
         kw, kh = (e - w) * 111.32 * math.cos(math.radians((s + n) / 2)), (n - s) * 110.57
         if e - w > WARN_EXTENT_DEG or n - s > WARN_EXTENT_DEG:
@@ -374,51 +521,99 @@ class SpatialPulsePlugin:
             if ans != QMessageBox.StandardButton.Yes:
                 return False
         kinds = [k for k in want if k in fetchers.KINDS]
+        prog = QProgressDialog("Starting / Başlıyor...", "İptal / Cancel", 0, 100, self.iface.mainWindow())
+        prog.setWindowTitle("SpatialPulse")
+        prog.setWindowModality(Qt.WindowModality.WindowModal)
+        prog.setMinimumDuration(0)
+        prog.setAutoClose(False)
+        prog.setAutoReset(False)
+        state = {"n": 0}
+
+        def step(text=None, inc=1):  # UI pump + cancel check at every step (also called from the fetchers)
+            if text:
+                prog.setLabelText(text)
+            state["n"] = min(99, state["n"] + inc)
+            prog.setValue(state["n"])
+            QApplication.processEvents()
+            if prog.wasCanceled():
+                raise _Cancelled()
+
+        fetchers.NOTES.clear()
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        try:
+        osm, dem_pack, errors, counts = None, None, [], {}
+        try:  # nothing is added to the project until every download has finished (cancel = no partial layers)
+            step("OpenStreetMap (Overpass)...", 2)
             if kinds:
                 try:
-                    js = fetchers.fetch_overpass(fetchers.build_query(bbox, kinds), progress=QApplication.processEvents)
-                    res = fetchers.parse_overpass(js, kinds)
-                    names = {"buildings": "SP_Buildings", "roads": "SP_Roads", "trees": "SP_Trees",
-                             "parks": "SP_Parks", "water": "SP_Water"}
-                    gt = {"buildings": "Polygon", "roads": "LineString", "trees": "Point", "parks": "Polygon",
-                          "water": "Polygon"}
-                    counts = []
-                    for k in kinds:
-                        items = res[k]
-                        if k == "water":  # rivers/streams are lines: separate layer, buffered at export time
-                            lines = [i for i in items if i["gtype"] == "LineString"]
-                            items = [i for i in items if i["gtype"] == "Polygon"]
-                            if lines:
-                                self._add_layer(self._make_layer(k, "LineString", "SP_Waterways", lines), k)
-                        if items:
-                            self._add_layer(self._make_layer(k, gt[k], names[k], items), k)
-                        counts.append("%s:%d" % (k, len(res[k])))
-                    self._msg("OSM downloaded (%s)." % ", ".join(counts), Qgis.MessageLevel.Success)
+                    js = fetchers.fetch_overpass(fetchers.build_query(bbox, kinds), progress=lambda: step(None, 1))
+                    osm = fetchers.parse_overpass(js, kinds)
+                    if "buildings" in kinds:
+                        step("Height sources / Yükseklik kaynakları...", 5)
+                        counts = self._estimate_heights(osm["buildings"], osm["roads"] if "roads" in kinds else
+                                                        self._roads_for_estimate(bbox, mode, step), mode, floors, bbox, step)
                 except fetchers.FetchError as exc:
-                    self._msg("OSM download failed: %s" % exc, Qgis.MessageLevel.Warning)
+                    errors.append("OSM download failed: %s" % exc)
             if "dem" in want:
+                step("AWS Terrarium DEM...", 5)
                 try:
-                    ww, hh, rows, mb = fetchers.fetch_terrarium(bbox, progress=QApplication.processEvents)
+                    ww, hh, rows, mb = fetchers.fetch_terrarium(bbox, progress=lambda: step(None, 1))
                     path = os.path.join(tempfile.gettempdir(), "spatialpulse_dem_%d.tif" % int(time.time()))
-                    fetchers.write_geotiff(path, ww, hh, rows, mb)
-                    dem = QgsRasterLayer(path, "SP_Auto_DEM")
-                    if not dem.isValid():
-                        raise fetchers.FetchError("DEM GeoTIFF could not be loaded")
+                    dem_pack = fetchers.write_geotiff(path, ww, hh, rows, mb)
+                except fetchers.FetchError as exc:
+                    errors.append("DEM download failed: %s" % exc)
+            step("Layers / Katmanlar...", 5)
+            if osm is not None:
+                names = {"buildings": "SP_Buildings", "roads": "SP_Roads", "trees": "SP_Trees",
+                         "parks": "SP_Parks", "water": "SP_Water"}
+                gt = {"buildings": "Polygon", "roads": "LineString", "trees": "Point", "parks": "Polygon",
+                      "water": "Polygon"}
+                made = []
+                for k in kinds:
+                    items = osm[k]
+                    if k == "water":  # rivers/streams are lines: separate layer, buffered at export time
+                        lines = [i for i in items if i["gtype"] == "LineString"]
+                        items = [i for i in items if i["gtype"] == "Polygon"]
+                        if lines:
+                            made.append((self._make_layer(k, "LineString", "SP_Waterways", lines), k))
+                    if items:
+                        made.append((self._make_layer(k, gt[k], names[k], items), k))
+                for lyr, k in made:
+                    self._add_layer(lyr, k)
+                self._msg("OSM downloaded (%s)%s." % (", ".join("%s:%d" % (k, len(osm[k])) for k in kinds),
+                          (" heights: " + ", ".join("%s=%d" % kv for kv in sorted(counts.items()))) if counts else ""),
+                          Qgis.MessageLevel.Success)
+            if dem_pack:
+                dem = QgsRasterLayer(dem_pack, "SP_Auto_DEM")
+                if dem.isValid():
                     proj = QgsProject.instance()
                     for old in proj.mapLayersByName("SP_Auto_DEM"):
                         proj.removeMapLayer(old.id())
                     proj.addMapLayer(dem)
                     self._msg("AWS Terrarium DEM added (SP_Auto_DEM).", Qgis.MessageLevel.Success)
-                except fetchers.FetchError as exc:
-                    self._msg("DEM download failed: %s" % exc, Qgis.MessageLevel.Warning)
+                else:
+                    errors.append("DEM GeoTIFF could not be loaded")
+        except _Cancelled:
+            self._msg("Download cancelled - nothing was added. / İptal edildi.", Qgis.MessageLevel.Warning)
+            return False
         except Exception as exc:  # never crash QGIS
             self._msg("Fetch failed: %s" % exc, Qgis.MessageLevel.Critical)
             return False
         finally:
             QApplication.restoreOverrideCursor()
+            prog.close()
+        for text in errors + list(fetchers.NOTES):
+            self._msg(text, Qgis.MessageLevel.Warning)
         return True
+
+    def _roads_for_estimate(self, bbox, mode, step):
+        """Mode 1 needs neighbouring road classes even when the user did not tick roads: one small extra query."""
+        if mode != 1:
+            return []
+        try:
+            js = fetchers.fetch_overpass(fetchers.build_query(bbox, ["roads"]), progress=lambda: step(None, 0))
+            return fetchers.parse_overpass(js, ["roads"])["roads"]
+        except fetchers.FetchError:
+            return []
 
     # ------------------------------------------------------------ public API
     def send_to_blender(self):
@@ -429,7 +624,8 @@ class SpatialPulsePlugin:
         for lyr in proj.mapLayers().values():
             if isinstance(lyr, QgsVectorLayer) and lyr.name().startswith("SP_"):
                 node = root.findLayer(lyr.id())
-                if node is not None and node.isVisible():
+                if (node is not None and node.isVisible() and lyr.featureCount() > 0
+                        and not lyr.extent().isNull()):
                     layers.append(lyr)
         if layers:
             return self._export_layers([(l, 0) for l in layers], interactive=True)
@@ -609,7 +805,7 @@ class SpatialPulsePlugin:
             if zs:
                 base_z = round(sum(zs) / len(zs), 2)
                 if skirt == "auto":
-                    sk = round(max(base_z - min(zs), 0.0) + 0.5, 2)
+                    sk = fetchers.skirt_for(zs, round(max(base_z - min(zs), 0.0) + 0.5, 2))  # coast: >= 1.5 m
         if isinstance(skirt, float):
             sk = skirt
         d = {"id": fid, "height": height, "base_z": round(base_z + base_off, 2), "skirt_depth": sk, "rings": rings}
@@ -699,7 +895,11 @@ class SpatialPulsePlugin:
             elif major and width >= 5.5 and not ow and L > 10.0:  # dashed centre line
                 d = 3.0
                 while d + 3.0 < L - 3.0 and dashes < MAX_DASH:
-                    a, b = qg.interpolate(d).asPoint(), qg.interpolate(d + 3.0).asPoint()
+                    ga, gb = qg.interpolate(d), qg.interpolate(d + 3.0)
+                    if ga.isNull() or gb.isNull():
+                        d += 9.0
+                        continue
+                    a, b = ga.asPoint(), gb.asPoint()
                     if not near_j(a, width / 2.0 + 4.0):
                         dx, dy = b.x() - a.x(), b.y() - a.y()
                         ln = math.hypot(dx, dy) or 1.0
@@ -765,7 +965,12 @@ class SpatialPulsePlugin:
                     if h is None:
                         k = self._num(f, fmap, FLOOR_KEYS)
                         h, on_top = (k * 3.0, True) if k else (6.0, False)
-                    extra = {"roof_shape": _str(f, fmap, "roof_shape"),
+                    hs = _str(f, fmap, "height_src")
+                    if hs not in fetchers.HEIGHT_SRC:  # layers without provenance: real attribute -> OSM_REAL
+                        hs = "OSM_REAL" if (h != 6.0 or on_top or self._num(f, fmap, HEIGHT_KEYS)) else "DEFAULT_6M"
+                    extra = {"height_src": hs,
+                             "shape_src": _str(f, fmap, "shape_src") or fetchers.decide_shape_src(_str(f, fmap, "roof_shape"), hs),
+                             "roof_shape": _str(f, fmap, "roof_shape"),
                              "roof_height": self._num(f, fmap, ("roof_height",)),
                              "material": _str(f, fmap, "material"), "name": _str(f, fmap, "name"),
                              "is_part": self._is_part(f, fmap), "roof_on_top": on_top}
@@ -788,7 +993,12 @@ class SpatialPulsePlugin:
         for layer, sel in pairs:
             src = layer.crs() if layer.crs().isValid() else proj.crs()
             ext = layer.boundingBoxOfSelected() if sel else layer.extent()
+            if layer.name().startswith("SP_") and (layer.featureCount() == 0 or ext.isNull()):
+                continue
             centres.append(QgsCoordinateTransform(src, wgs, proj).transformBoundingBox(ext).center())
+        if not centres:
+            self._msg("No exportable geometry in the selected layer(s).", Qgis.MessageLevel.Warning)
+            return
         if self.anchor is not None and self.utm is not None:
             to_utm = QgsCoordinateTransform(wgs, self.utm, proj)
             for c in centres:
