@@ -24,11 +24,14 @@ Repo: QGIS -> Blender köprüsü (`spatialpulse_qgis/` PyQGIS eklentisi, `spatia
 - Testler: `python -m unittest tests.test_fetchers` + `blender.exe -b --python tests/blender_check.py` + `blender.exe -b --python tests/blender_bvh_check.py` (BVHTree ışın kanıtı: 0 gömülü, 0 havada).
 
 ## 5. Geometri sözleşmesi (v3.5)
-- Z üst yüzeyleri (DEM üstü): asfalt 0.08 < çizgi/zebra 0.12 < park 0.18 < kaldırım/bisiklet/refüj 0.22 < bordür 0.25 (`fetchers.Z_OFF`).
+- Z üst yüzeyleri (DEM üstü): asfalt 0.15 < çizgi/zebra 0.20 < park 0.25 < kaldırım/bisiklet/refüj 0.30 < bordür 0.35 (Blender `Z_OFF` aynası testle eşit tutulur) (`fetchers.Z_OFF`).
 - Deniz: ayrı düzlem YOK. DEM <= 0.10 m hücreler 0.0'a düzleşir ve aynı arazi mesh'inde `D5_Water` slotunu alır. DEM ızgarası ~10 m, >= 64x64. Cephe detayı varsayılan KAPALI.
-- Bina: giriş kotu BLENDER tarafında gerçek SP_Terrain üçgenlerinden hesaplanır (köşe + ızgara kesişimleri + iç düğümler = kesin max/min): giriş = max(max, ort+0.25)+0.02; koyu `D5_Foundation` bloğu min-1.5 m. QGIS base_z yalnız arazi yoksa yedektir. Ayak izi DP ile 0.12 m sadeleştirilir./
+- Bina: gövde = max(arazi altı, analitik + BVH) + 0.30 m'den başlar; koyu `D5_Foundation` bloğu min(arazi) - 2.0 m'ye iner. QGIS base_z yalnız arazi yoksa yedek. Ayak izi DP ile 0.12 m sadeleştirilir.
 - Düz çatı: 0.35 m parapet + 0.25 m teras girintisi (yalnız binalar). Zebra: kavşak ağzından 3.5 m geride, 0.5/0.5 şerit, dar/bozuk kesişimde üretme.
 - Lamba/ağaç: yalnız kaldırım/refüj/park, asfalt/zebra/bina(<1.5 m) dışı. Tüm katmanlar seçili bbox'a kırpılır (binalar centroid ile).
 - İndirme `QgsTask` ile arka planda; QGIS nesnelerine yalnızca ana iş parçacığında dokun.
 - Yükseklikte (Z~120 m) float32 hassasiyeti ~1e-5: Z eşitlik toleransı en az 1e-3 olsun (1e-6 çatıları sessizce yok eder). Testlerde 120 m'lik tepe senaryosu zorunlu.
 - Yol/park/kaldırım giydirme: poligon arazi üçgenlerinin ızgara+köşegen düzlemleriyle `bisect_plane` ile kesilir (`_split_on_terrain`); kenar bölmek yetmez (kıvrımda kiriş araziye gömülür/asılır). Blender paneli `vX | DEM: OK/--` gösterir: eski betik/arazisiz durum görünür olsun.
+- Viewport `clip_start = max(0.3, clip_end/20000)`: derinlik hassasiyeti far/near oranıdır (kamera hareketinde z-fighting'in asıl nedeni).
+- Yol genişlikleri `fetchers.road_width` (service 4, unclassified 5, living_street/pedestrian 3.5, path/steps/track 2); şerit/zebra yalnız `markings_allowed` (araç yolu >= 5.5 m). Zebra kavşak merkezinden >= 4.5 m, dar açılı (<45°) kavşakta yok.
+- Zemin dokusu OSM veya Esri World Imagery (atıf zorunlu: Esri, Maxar, Earthstar Geographics; kullanım koşulları kullanıcıya ait). Terrain kenarları AÇIK kabuk, yan duvar yok.

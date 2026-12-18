@@ -132,7 +132,7 @@ class GeometryTests(unittest.TestCase):
 class V35LayerRuleTests(unittest.TestCase):
     def test_z_stack_is_strictly_ordered(self):
         z = fetchers.Z_OFF
-        self.assertEqual((z["asphalt"], z["marking"], z["sidewalk"], z["park"], z["curb"]), (0.08, 0.12, 0.22, 0.18, 0.25))
+        self.assertEqual((z["asphalt"], z["marking"], z["sidewalk"], z["park"], z["curb"]), (0.15, 0.20, 0.30, 0.25, 0.35))
         order = ["asphalt", "marking", "park", "sidewalk", "curb"]
         self.assertEqual(order, sorted(order, key=lambda k: z[k]))
         self.assertEqual(z["bike"], z["sidewalk"])
@@ -146,13 +146,48 @@ class V35LayerRuleTests(unittest.TestCase):
         self.assertEqual(fetchers.grid_size(1000, 1000), (101, 101))
         self.assertEqual(fetchers.grid_size(50000, 640), (192, 65))
 
-    def test_building_entry_is_high_side_and_foundation_reaches_below_lowest_corner(self):
-        zs = [118.0, 121.0, 119.5, 120.0]  # steep slope: the whole body must stand above the highest corner
+    def test_building_body_starts_030_above_highest_terrain_foundation_2m_below_lowest(self):
+        zs = [118.0, 121.0, 119.5, 120.0]
         entry = fetchers.building_entry(zs)
-        self.assertEqual(entry, 121.0)
-        self.assertGreaterEqual(entry, max(zs))
-        self.assertEqual(fetchers.foundation_depth(zs, entry), 4.5)  # 121 -> 118 - 1.5
-        self.assertEqual(fetchers.building_entry([5.0, 5.0, 5.0]), 5.25)  # flat ground: mean + 0.25 m
+        self.assertAlmostEqual(entry, 121.30)
+        self.assertGreaterEqual(entry - max(zs), 0.30 - 1e-9)
+        self.assertEqual(fetchers.foundation_depth(zs, entry), 5.3)  # 121.30 -> 118 - 2.0
+        self.assertAlmostEqual(fetchers.building_entry([5.0, 5.0, 5.0]), 5.30)  # flat ground too
+
+    def test_road_widths_per_class_and_narrow_roads_get_no_markings(self):
+        w = fetchers.road_width
+        self.assertEqual((w("service"), w("unclassified"), w("living_street"), w("pedestrian")), (4.0, 5.0, 3.5, 3.5))
+        self.assertEqual((w("path"), w("steps"), w("track")), (2.0, 2.0, 2.0))
+        self.assertEqual(w("residential", 7.5), 7.5)
+        self.assertEqual(w("path", 1.0), 2.0)  # tiny width tags fall back to the class table
+        for hw in ("service", "unclassified", "living_street", "pedestrian", "path", "steps", "track", "footway"):
+            self.assertFalse(fetchers.markings_allowed(hw, fetchers.road_width(hw)), hw)
+        self.assertTrue(fetchers.markings_allowed("residential", 6.0))
+        self.assertFalse(fetchers.markings_allowed("residential", 5.0))
+        self.assertFalse(fetchers.markings_allowed("service", 8.0))  # service lanes never get a centre line
+
+    def test_every_street_class_survives_overpass_parsing(self):
+        classes = ["residential", "service", "unclassified", "living_street", "pedestrian", "track", "steps", "path", "footway"]
+        js = {"elements": [{"type": "way", "id": i, "tags": {"highway": c},
+                            "geometry": [{"lat": 38.43, "lon": 27.13 + i * 1e-4}, {"lat": 38.4305, "lon": 27.1302 + i * 1e-4}]}
+                           for i, c in enumerate(classes)]}
+        roads = fetchers.parse_overpass(js, ["roads"])["roads"]
+        self.assertEqual(sorted(fetchers.class_counts(roads)), sorted(classes))
+        self.assertIn('way["highway"]', fetchers.build_query((27.13, 38.43, 27.14, 38.44), ["roads"]))
+
+    def test_crosswalk_never_closer_than_4_5_m_to_junction_and_not_in_acute_junctions(self):
+        self.assertEqual(fetchers.zebra_span(40.0, 0.5, False), (4.5, 7.5))
+        self.assertEqual(fetchers.zebra_span(40.0, 0.5, True), (32.5, 35.5))
+        self.assertTrue(fetchers.junction_angle_ok((1, 0), (0, 1)))
+        self.assertTrue(fetchers.junction_angle_ok((1, 0), (-1, 1)))   # 135 deg between rays = 45 deg between lines
+        self.assertFalse(fetchers.junction_angle_ok((1, 0), (1, 0.3)))  # ~17 deg: acute
+        self.assertFalse(fetchers.junction_angle_ok((1, 0), (0, 0)))
+
+    def test_basemap_sources_osm_and_esri(self):
+        self.assertIn("{z}/{x}/{y}", fetchers.TILE_SOURCES["osm"])
+        esri = fetchers.TILE_SOURCES["esri"]
+        self.assertIn("World_Imagery", esri)
+        self.assertLess(esri.index("{y}"), esri.index("{x}"))  # Esri order is z/y/x
 
     def test_heights_are_clamped_unless_user_verified(self):
         self.assertEqual(fetchers.clamp_height(400, "OSM_REAL"), 120.0)

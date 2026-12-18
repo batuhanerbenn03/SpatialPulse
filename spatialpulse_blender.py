@@ -2,7 +2,7 @@
 bl_info = {
     "name": "SpatialPulse - QGIS Live Bridge",
     "author": "SpatialPulse Contributors",
-    "version": (3, 9, 0),
+    "version": (4, 0, 0),
     "blender": (5, 3, 0),
     "location": "3D Viewport > N-Panel > SpatialPulse",
     "description": "QGIS to Blender bridge: buildings, roofs, facades, roads, trees, water, DEM terrain, D5 PBR materials, "
@@ -25,6 +25,10 @@ from mathutils import Matrix, Vector
 BRIDGE_JSON = os.path.join(tempfile.gettempdir(), "spatialpulse_bridge.json")
 BRIDGE_PNG = os.path.join(tempfile.gettempdir(), "spatialpulse_basemap.png")
 SEA_LEVEL, PARAPET_H, PARAPET_T, FOLLOW_STEP = 0.10, 0.35, 0.25, 4.0  # SEA_LEVEL mirrors fetchers.SEA_LEVEL
+BUILD_CLEAR, FOUND_BELOW = 0.30, 2.0  # body starts 0.30 m above the highest terrain; foundation to 2.0 m below the lowest
+# mirrors fetchers.Z_OFF (tested for equality); the JSON z_off wins, this is the fallback by feature kind
+Z_OFF = {"asphalt": 0.15, "marking": 0.20, "park": 0.25, "sidewalk": 0.30, "bike": 0.30, "median": 0.30, "curb": 0.35,
+         "crosswalk": 0.20}
 COLL = "SpatialPulse_Import"
 SUN = "SpatialPulse_Sun"
 TREE_TPL = "_SP_Tree_Broadleaf"
@@ -50,7 +54,7 @@ ROOF_MAP = {"gabled": "gabled", "gambrel": "gabled", "mansard": "hipped", "saltb
             "half-hipped": "hipped", "pyramidal": "pyramidal", "dome": "pyramidal", "flat": "flat"}
 
 _state = {"auto": False, "last_ts": 0.0, "last_mtime": 0.0, "importing": False,
-          "lat": DEFAULT_LAT, "lon": DEFAULT_LON, "warn": "", "labels": 0, "zfn": None, "terrain": False}
+          "lat": DEFAULT_LAT, "lon": DEFAULT_LON, "warn": "", "labels": 0, "zfn": None, "terrain": False, "bvh": None}
 
 # ----------------------------------------------------------------- TR | EN
 _T = {
@@ -133,7 +137,7 @@ def _material(name, color, rough=0.8):
 _SIMPLE = {
     "D5_Wall_Plaster": ((0.66, 0.62, 0.54), (0.50, 0.46, 0.39), 25.0, 0.90, 0.0, 0.15),
     "D5_Balcony": ((0.62, 0.62, 0.60), (0.50, 0.50, 0.48), 40.0, 0.85, 0.0, 0.20),
-    "D5_Roof_Concrete": ((0.55, 0.55, 0.56), (0.42, 0.42, 0.44), 30.0, 0.90, 0.0, 0.25),
+    "D5_Roof_Concrete": ((0.36, 0.36, 0.38), (0.27, 0.27, 0.29), 30.0, 0.90, 0.0, 0.25),  # darker than the plaster: roofs read from above
     "D5_Asphalt": ((0.05, 0.05, 0.055), (0.11, 0.11, 0.12), 60.0, 0.85, 0.0, 0.30),
     "D5_BikeLane": ((0.55, 0.14, 0.10), (0.45, 0.10, 0.08), 50.0, 0.80, 0.0, 0.10),
     "D5_Median_Grass": ((0.12, 0.32, 0.08), (0.20, 0.42, 0.12), 80.0, 1.00, 0.0, 0.40),
@@ -317,6 +321,43 @@ def _simplify_ring(ring, tol=0.12):
         return ring
     a0 = abs(_area(ring))
     return out if a0 == 0 or abs(abs(_area(out)) - a0) <= 0.03 * a0 else ring
+
+
+def _terrain_bvh():
+    """BVHTree of SP_Terrain (independent ray-cast cross-check of the analytic sampler) -> z(x, y) or None."""
+    ob = bpy.data.objects.get("SP_Terrain")
+    if ob is None or not ob.data.polygons:
+        return None
+    from mathutils.bvhtree import BVHTree
+    bpy.context.view_layer.update()
+    tree = BVHTree.FromObject(ob, bpy.context.evaluated_depsgraph_get())
+    mw, inv = ob.matrix_world, ob.matrix_world.inverted()
+    o_dir = inv.to_3x3() @ Vector((0.0, 0.0, -1.0))
+
+    def z(x, y):
+        hit = tree.ray_cast(inv @ Vector((x, y, 20000.0)), o_dir)
+        return (mw @ hit[0]).z if hit[0] is not None else None
+    return z
+
+
+def _footprint_range(ring):
+    """(min, max) terrain height under a footprint: analytic exact extremes + BVH ray-cast lattice/corners (max of both)."""
+    zs = _footprint_zs(_state["zfn"], ring)
+    zb = _state.get("bvh")
+    if zb is not None:
+        xs, ys = [p[0] for p in ring], [p[1] for p in ring]
+        st = max(2.0, math.sqrt((max(xs) - min(xs)) * (max(ys) - min(ys)) / 150.0))
+        pts = list(ring)
+        y = min(ys) + st / 2
+        while y < max(ys):
+            x = min(xs) + st / 2
+            while x < max(xs):
+                if _pip(x, y, ring):
+                    pts.append((x, y))
+                x += st
+            y += st
+        zs += [z for z in (zb(x, y) for x, y in pts) if z is not None]
+    return min(zs), max(zs)
 
 
 def _footprint_zs(zfn, ring):
@@ -808,7 +849,7 @@ def _drape(bm_main, f, mat):
     zfn = _state["zfn"] if f.get("follow") else None
     if zfn is not None:
         try:
-            _build_poly(bm_main, f["rings"], bz - skirt, f["height"] + skirt, bz, mat, None, zfn=zfn, z_off=f.get("z_off", bz))
+            _build_poly(bm_main, f["rings"], bz - skirt, f["height"] + skirt, bz, mat, None, zfn=zfn, z_off=f.get("z_off", Z_OFF.get(f.get("kind"), bz)))
             return
         except Exception as exc:
             print("SpatialPulse drape failed, flat fallback:", exc)
@@ -883,9 +924,9 @@ def _build_layer(meta, feats, coll, sc):
                 bz, skirt = f.get("base_z", 0.0), f.get("skirt_depth", 0.0)
                 zfn = _state["zfn"]
                 if zfn is not None:  # sit on the REAL SP_Terrain surface (QGIS DEM samples may be missing/offset)
-                    zs = _footprint_zs(zfn, rings[0])
-                    entry = max(max(zs), sum(zs) / len(zs) + 0.25) + 0.02  # high side / flat: 0.27 m above ground
-                    bz, skirt = entry, entry - (min(zs) - 1.5)
+                    zmin, zmax = _footprint_range(rings[0])
+                    bz = zmax + BUILD_CLEAR  # body never below the highest terrain point under the footprint
+                    skirt = bz - (zmin - FOUND_BELOW)  # closed D5_Foundation block down to 2 m under the lowest point
                 mat = M_BRICK if "brick" in str(f.get("material") or "").lower() else M_PLASTER
                 if skirt > 0.01:  # dark foundation block: min corner - 1.5 m up to the entry level; body stands above it
                     _build_poly(bm_main, rings, bz - skirt, skirt, bz, M_FOUND, None)
@@ -951,6 +992,7 @@ def _set_clip_end(meta):
                 for sp in area.spaces:
                     if sp.type == 'VIEW_3D':
                         sp.clip_end = clip
+                        sp.clip_start = max(0.3, clip / 20000.0)  # depth precision ~ far/near: keep the ratio <= 20000
 
 
 def _focus(objs):
@@ -1008,6 +1050,7 @@ def do_import(focus=False):
         _build_ground(meta, data, coll)
         _state["zfn"] = _make_zfn()
         _state["terrain"] = _state["zfn"] is not None
+        _state["bvh"] = _terrain_bvh() if _state["terrain"] else None
         print("SpatialPulse v%d.%d.%d import: terrain=%s" % (bl_info["version"] + (_state["terrain"],)))
         objs = []
         for layer in layers:

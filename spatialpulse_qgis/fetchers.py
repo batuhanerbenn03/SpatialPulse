@@ -22,6 +22,8 @@ OVERPASS_MIRRORS = (
     "https://overpass.kumi.systems/api/interpreter",
 )
 OSM_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
+TILE_SOURCES = {"osm": OSM_TILE_URL,  # (c) OpenStreetMap contributors
+                "esri": "https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}"}  # Esri, Maxar
 TERRARIUM_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
 NODATA = -9999.0
 KINDS = ("buildings", "roads", "trees", "parks", "water")
@@ -524,9 +526,10 @@ def should_mark_verified(changed_names, current_src, locked):
 
 # ------------------------------------------------------------ v3.5 layer / crossing rules (pure, unit-tested)
 # Z of each TOP surface above the DEM (m). Strict stack: terrain < asphalt < markings < park < sidewalk < curb.
-Z_OFF = {"asphalt": 0.08, "marking": 0.12, "park": 0.18, "sidewalk": 0.22, "bike": 0.22, "median": 0.22, "curb": 0.25}
+Z_OFF = {"asphalt": 0.15, "marking": 0.20, "park": 0.25, "sidewalk": 0.30, "bike": 0.30, "median": 0.30, "curb": 0.35}
 SEA_LEVEL = 0.10  # DEM cells <= this are sea: flattened to 0.0 m and given D5_Water INSIDE the terrain mesh (no separate plane)
-FOUNDATION_SKIRT, HEIGHT_MIN, HEIGHT_MAX = 1.5, 3.0, 120.0
+FOUNDATION_SKIRT, BUILDING_CLEARANCE, HEIGHT_MIN, HEIGHT_MAX = 2.0, 0.30, 3.0, 120.0
+MARK_SKIRT, ZEBRA_MIN_CENTER = 0.03, 4.5
 ZEBRA_SETBACK, STRIPE_W, STRIPE_PITCH, ZEBRA_LEN = 3.5, 0.5, 1.0, 3.0
 FURNITURE_BUILDING_GAP = 1.5
 
@@ -543,10 +546,53 @@ def zebra_offsets(width):
 def zebra_span(seg_len, mouth, at_end):
     """Along-segment (d_start, d_end) of a crossing block whose near edge is ZEBRA_SETBACK behind the junction mouth.
     at_end: junction is at the segment end (else the start). None if the segment is too short to hold it."""
-    near = mouth + ZEBRA_SETBACK
+    near = max(ZEBRA_MIN_CENTER, mouth + ZEBRA_SETBACK)  # never closer than 4.5 m to the junction centre
     if seg_len < near + ZEBRA_LEN + 2.0:
         return None
     return (seg_len - near - ZEBRA_LEN, seg_len - near) if at_end else (near, near + ZEBRA_LEN)
+
+
+def junction_angle_ok(d1, d2, min_deg=45.0):
+    """False for acute (< 45 deg) junctions: direction vectors of the two roads leaving the junction node."""
+    l1, l2 = math.hypot(*d1), math.hypot(*d2)
+    if l1 == 0 or l2 == 0:
+        return False
+    return abs(d1[0] * d2[0] + d1[1] * d2[1]) / (l1 * l2) <= math.cos(math.radians(min_deg))
+
+
+# Road widths (m) per OSM highway class. Pedestrian-type classes are drawn as walkway surface (WALK_CLASSES).
+ROAD_WIDTH = {"motorway": 14.0, "trunk": 12.0, "primary": 10.0, "secondary": 8.5, "tertiary": 7.0, "unclassified": 5.0,
+              "residential": 6.0, "service": 4.0, "living_street": 3.5, "pedestrian": 3.5, "path": 2.0, "steps": 2.0,
+              "track": 2.0, "footway": 2.0, "motorway_link": 6.0, "trunk_link": 6.0, "primary_link": 6.0,
+              "secondary_link": 5.0, "tertiary_link": 5.0}
+WALK_CLASSES = ("pedestrian", "path", "steps", "track", "footway")
+VEHICLE_MARKED = ("motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential",
+                  "motorway_link", "trunk_link", "primary_link", "secondary_link", "tertiary_link")
+
+
+def road_width(hw, width_tag=None, lanes=None):
+    """Realistic carriageway width: explicit width tag (>= 2 m) > lanes*3+0.6 (vehicle roads) > class table."""
+    if width_tag and width_tag >= 2.0:
+        w = width_tag
+    elif lanes and hw not in WALK_CLASSES:
+        w = lanes * 3.0 + 0.6
+    else:
+        w = ROAD_WIDTH.get(hw, 6.0)
+    return max(2.0, min(w, 24.0))
+
+
+def markings_allowed(hw, width):
+    """Centre line / crosswalk only on vehicle roads at least 5.5 m wide: never on alleys, service roads or paths."""
+    return hw in VEHICLE_MARKED and width >= 5.5
+
+
+def class_counts(items):
+    """{highway class: count} of parsed road items (field diagnostic shown after a fetch)."""
+    out = {}
+    for it in items:
+        k = (it.get("props") or {}).get("highway") or "?"
+        out[k] = out.get(k, 0) + 1
+    return out
 
 
 def sea_flatten(z):
@@ -561,9 +607,9 @@ def grid_size(width, height, step=10.0, lo=64, hi=192):
 
 
 def building_entry(zs):
-    """Visible ground-floor level of a building: the HIGH side of the footprint (max corner), or mean + 0.25 m on flat
-    ground. The whole body therefore stands above the terrain; the dark foundation block fills the gap below it."""
-    return max(max(zs), sum(zs) / len(zs) + 0.25)
+    """Ground-floor level: BUILDING_CLEARANCE (0.30 m) above the HIGHEST terrain under the footprint, so no part of the body
+    is ever below the surface; the dark foundation block fills the gap down to the lowest point."""
+    return max(zs) + BUILDING_CLEARANCE
 
 
 def foundation_depth(zs, entry):
@@ -587,14 +633,14 @@ def tile_plan(bbox, zmax=17, max_tiles=4):
     return z, x0, y0, x1, y1
 
 
-def fetch_osm_tiles(bbox, zmax=17, max_tiles=4, log=None, progress=None):
+def fetch_osm_tiles(bbox, zmax=17, max_tiles=4, log=None, progress=None, source="osm"):
     """Raw OSM raster tiles (<= 16) for the basemap: -> (z, x0, y0, x1, y1, {(x, y): png_bytes}). Stitched by the plugin."""
     z, x0, y0, x1, y1 = tile_plan(bbox, zmax, max_tiles)
     tiles = {}
     for x in range(x0, x1 + 1):
         for y in range(y0, y1 + 1):
             try:
-                tiles[(x, y)] = _http_fetch(OSM_TILE_URL.format(z=z, x=x, y=y), timeout=20, log=log, progress=progress)
+                tiles[(x, y)] = _http_fetch(TILE_SOURCES.get(source, OSM_TILE_URL).format(z=z, x=x, y=y), timeout=20, log=log, progress=progress)
             except FetchError:
                 continue
     if not tiles:

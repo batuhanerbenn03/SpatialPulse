@@ -56,12 +56,12 @@ layers = [
         poly("ski", [sq(10, 30, 12, 10)], height=9.0, base_z=0.0, skirt=1.5, height_src="OSM_REAL", roof_shape="skillion"),
     ]),
     layer("Rd", "road", [
-        poly("a", [sq(-10, -5, 40, 8)], "asphalt", base_z=120.2, z_off=0.08, follow=True),
-        poly("w", [sq(-10, 3, 40, 2)], "sidewalk", base_z=120.2, z_off=0.22, follow=True),
-        poly("z", [sq(5, -4, 0.5, 3)], "crosswalk", base_z=120.2, z_off=0.12, skirt=0.02, follow=True),
+        poly("a", [sq(-10, -5, 40, 8)], "asphalt", base_z=120.2, z_off=0.15, follow=True),
+        poly("w", [sq(-10, 3, 40, 2)], "sidewalk", base_z=120.2, z_off=0.30, follow=True),
+        poly("z", [sq(5, -4, 0.5, 3)], "crosswalk", base_z=120.2, z_off=0.20, skirt=0.03, follow=True),
     ]),
-    layer("Pk", "green", [poly("p", [sq(-8, 20, 16, 10)], "park", base_z=120.2, z_off=0.18, follow=True),
-                          poly("c", [sq(-8, 20, 16, 0.35)], "curb", base_z=120.2, z_off=0.25, follow=True)]),
+    layer("Pk", "green", [poly("p", [sq(-8, 20, 16, 10)], "park", base_z=120.2, z_off=0.25, follow=True),
+                          poly("c", [sq(-8, 20, 16, 0.35)], "curb", base_z=120.2, z_off=0.35, follow=True)]),
     layer("Tr", "tree", [{"id": "t", "height": 0.0, "base_z": 0.0, "skirt_depth": 0.0, "rings": [],
                           "points": [[20.0, 15.0, 5.0]], "species": "broadleaf"}]),
 ]
@@ -109,9 +109,9 @@ ff = [c for c in fnd if 10 <= c.x <= 22 and 10 <= c.y <= 20]
 tmax = max(zfn(x, y) for x in (10, 16, 22) for y in (10, 15, 20))
 tmax = max(zfn(10 + 0.5 * a, 10 + 0.5 * b) for a in range(25) for b in range(21))  # dense probe incl. the bump
 check(tmax > 124.5, "terrain bump inside footprint probed (%.2f)" % tmax)
-check(min(c.z for c in bf) >= tmax - 1e-3 and min(c.z for c in bf) - tmax < 0.35, "body bottom %.2f >= highest terrain under footprint %.2f" % (min(c.z for c in bf), tmax))
+check(min(c.z for c in bf) >= tmax + 0.30 - 1e-3 and min(c.z for c in bf) - tmax < 0.36, "body bottom %.2f >= highest terrain under footprint %.2f" % (min(c.z for c in bf), tmax))
 tmin = min(zfn(10 + 0.5 * a, 10 + 0.5 * b) for a in range(25) for b in range(21))
-check(abs(min(c.z for c in ff) - (tmin - 1.5)) < 0.05, "foundation reaches lowest terrain %.2f - 1.5 m (%.2f)" % (tmin, min(c.z for c in ff)))
+check(abs(min(c.z for c in ff) - (tmin - 2.0)) < 0.05, "foundation reaches lowest terrain %.2f - 2.0 m (%.2f)" % (tmin, min(c.z for c in ff)))
 check(min(c.z for c in ff) < min(zfn(10, 10), zfn(10, 20)), "foundation goes below the low-side terrain")
 top_flat = max(c.z for c in bf)
 E1 = min(c.z for c in bf)  # entry level chosen from the real terrain (incl. the bump)
@@ -132,7 +132,7 @@ for p in rd.data.polygons:
     for i in p.vertices:
         co = rd.data.vertices[i].co
         by_mat.setdefault(rd.data.materials[p.material_index].name, []).append((co.z, zfn(co.x, co.y)))
-off = {"D5_Asphalt": 0.08, "D5_Sidewalk": 0.22, "D5_Road_Markings": 0.12}
+off = {"D5_Asphalt": 0.15, "D5_Sidewalk": 0.30, "D5_Road_Markings": 0.20}
 for m, lst in by_mat.items():
     tops = [z - t for z, t in lst if z - t > -0.01]
     check(tops and abs(max(tops) - off[m]) < 2e-3, "%s drapes terrain+%.3f (max offset %.4f)" % (m, off[m], max(tops or [0])))
@@ -147,7 +147,7 @@ for p in pk.data.polygons:
         co = pk.data.vertices[i].co
         m = pk.data.materials[p.material_index].name
         pz[m] = max(pz.get(m, -9), co.z - zfn(co.x, co.y))
-check(abs(pz["SP_Green"] - 0.18) < 2e-3 and abs(pz["D5_Sidewalk"] - 0.25) < 2e-3, "park 0.18 / curb 0.25 above terrain: %s" % pz)
+check(abs(pz["SP_Green"] - 0.25) < 2e-3 and abs(pz["D5_Sidewalk"] - 0.35) < 2e-3, "park 0.25 / curb 0.35 above terrain: %s" % pz)
 tr = bpy.data.objects.get("_SP_Tree_Broadleaf")
 lp = bpy.data.objects.get("_SP_Street_Lamp")
 check(tr is not None and abs(min(v.co.z for v in tr.data.vertices)) < 1e-6, "tree origin at base (min z=0)")
@@ -164,12 +164,26 @@ json.dump(data, open(sp.BRIDGE_JSON, "w"))
 assert sp.do_import()
 fb = [o for o in bpy.data.objects if o.get("sp_layer", "").startswith("SP_Bld")][0]
 bz_ = [v.co.z for p in fb.data.polygons if p.material_index != 7 for v in [fb.data.vertices[i] for i in p.vertices]]
-check(abs(min(bz_) - 50.27) < 0.02, "flat terrain: body bottom %.2f = ground + 0.27 (not buried)" % min(bz_))
-check(min(v.co.z for v in fb.data.vertices) < 50.0 - 1.4, "flat terrain: foundation block hides the seam")
+check(abs(min(bz_) - 50.30) < 0.02, "flat terrain: body bottom %.2f = ground + 0.30 (not buried)" % min(bz_))
+check(min(v.co.z for v in fb.data.vertices) < 50.0 - 1.9, "flat terrain: foundation block hides the seam")
 jit = [(0, 0), (5, 0.04), (10, 0), (10, 4), (10.03, 6), (10, 8), (5, 8.05), (0, 8), (0.02, 4)]
 sr = sp._simplify_ring(jit)
 check(len(sr) == 4, "maquette clean-up: %d jittery/collinear points -> %d corners" % (len(jit), len(sr)))
 check(len(sp._simplify_ring([(0, 0), (4, 0), (4, 3), (0, 3)])) == 4 and len(sp._simplify_ring([(0, 0), (1, 0.5), (2, 0)])) == 3, "real corners / tiny triangles untouched")
+# v4.0 contracts: Z_OFF mirrors fetchers, roofs darker than plaster, terrain is an open shell (no side walls)
+fspec = importlib.util.spec_from_file_location("fetchers_t", ROOT / "spatialpulse_qgis" / "fetchers.py")
+fm = importlib.util.module_from_spec(fspec)
+sys.modules["fetchers_t"] = fm
+fspec.loader.exec_module(fm)
+check(dict(fm.Z_OFF, crosswalk=fm.Z_OFF["marking"]) == sp.Z_OFF, "Blender Z_OFF == fetchers.Z_OFF")
+lum = lambda c: 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
+check(lum(sp._SIMPLE["D5_Wall_Plaster"][0]) - lum(sp._SIMPLE["D5_Roof_Concrete"][0]) >= 0.2, "roof concrete >= 0.2 darker than plaster")
+import bmesh as _bm
+tb = _bm.new()
+tb.from_mesh(bpy.data.objects["SP_Terrain"].data)
+bnd = sum(1 for e in tb.edges if len(e.link_faces) == 1)
+check(len(tb.faces) == 2 * (cols - 1) * (rows - 1) and bnd == 4 * (cols - 1), "terrain open shell: %d faces, %d boundary edges, no side walls" % (len(tb.faces), bnd))
+tb.free()
 # N-panel draw() must run to the end in both states (a raise here hides every widget below the language buttons)
 class _Rec:
     def __init__(self, log):
@@ -194,7 +208,7 @@ for terrain_on in (True, False):
     except Exception as exc:
         ok, log = False, [("EXC", repr(exc))]
     labels = [t for n_, t in log if n_ == "label" and t]
-    check(ok and any(str(t).startswith("v3.9.0 | DEM: " + ("OK" if terrain_on else "--")) for t in labels) and len(log) > 25,
+    check(ok and any(str(t).startswith("v4.0.0 | DEM: " + ("OK" if terrain_on else "--")) for t in labels) and len(log) > 25,
           "panel draw() complete, terrain=%s (%d widget calls)" % (terrain_on, len(log)))
 print("RESULT", "FAIL" if fails else "OK")
 sys.exit(1 if fails else 0)

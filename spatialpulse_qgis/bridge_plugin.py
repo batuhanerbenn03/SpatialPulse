@@ -44,10 +44,6 @@ GREEN_WORDS = ("park", "yesil", "green")
 WATER_WORDS = ("water", "deniz", "waterway")
 KIND_CATEGORY = {"buildings": "building", "roads": "road", "trees": "tree", "parks": "green", "water": "water"}
 WARN_EXTENT_DEG = 0.03   # fetch window larger than this asks for confirmation (RAM guard)
-ROAD_W = {"motorway": 14.0, "trunk": 12.0, "primary": 10.0, "secondary": 8.5, "tertiary": 7.0, "unclassified": 6.0,
-          "residential": 6.0, "living_street": 5.0, "service": 4.0, "motorway_link": 6.0, "trunk_link": 6.0,
-          "primary_link": 6.0, "secondary_link": 5.0, "tertiary_link": 5.0}
-WALK_W = {"footway": 2.0, "path": 1.6, "pedestrian": 4.0, "steps": 1.6, "track": 2.5}
 BIKE_W = {"cycleway": 2.0}
 MAJOR = ("motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential", "living_street")
 SKIP_HW = ("proposed", "construction", "razed", "abandoned", "corridor", "elevator")
@@ -179,7 +175,7 @@ class FetchDialog(QDialog):
     ITEMS = (("buildings", "Binalar / Buildings (OSM)"), ("roads", "Yollar / Roads (OSM)"),
              ("trees", "Ağaçlar / Trees (OSM)"), ("parks", "Yeşil alanlar / Parks (OSM)"),
              ("water", "Su / Water (OSM)"), ("dem", "Arazi / DEM (AWS Terrarium)"),
-             ("basemap", "Harita zemini / Basemap (OSM tiles)"))
+             ("basemap", "Harita zemini / Basemap texture"))
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -192,6 +188,10 @@ class FetchDialog(QDialog):
             cb.setChecked(True)
             lay.addWidget(cb)
             self.boxes[key] = cb
+        lay.addWidget(QLabel("Zemin dokusu / Basemap source"))
+        self.tiles_combo = QComboBox()
+        self.tiles_combo.addItems(["OSM Harita / OSM Map (varsayılan)", "Esri World Imagery (Uydu / Satellite)"])
+        lay.addWidget(self.tiles_combo)
         lay.addWidget(QLabel("Yükseklik Modu / Height Source"))
         self.combo = QComboBox()
         self.combo.addItems(["Otomatik Uydu (GHSL/DSM) + Kentsel Analiz (Önerilen)",
@@ -211,6 +211,9 @@ class FetchDialog(QDialog):
 
     def selected(self):
         return [k for k, cb in self.boxes.items() if cb.isChecked()]
+
+    def tile_source(self):
+        return "esri" if self.tiles_combo.currentIndex() == 1 else "osm"
 
     def mode(self):  # 1 auto (DSM/GHSL + urban estimate), 2 raw OSM (6 m), 3 manual floors
         return self.combo.currentIndex() + 1
@@ -274,10 +277,10 @@ def _singles(g):
 class _FetchTask(QgsTask):
     """Background download (stdlib only, no QGIS objects touched): Overpass + parse + Terrarium DEM GeoTIFF."""
 
-    def __init__(self, bbox, kinds, want_dem, need_roads, on_done, want_tiles=False):
+    def __init__(self, bbox, kinds, want_dem, need_roads, on_done, want_tiles=False, tile_source="osm"):
         super().__init__("SpatialPulse: OSM + DEM", getattr(QgsTask, "Flag", QgsTask).CanCancel)
         self.bbox, self.kinds, self.want_dem, self.need_roads, self.on_done = bbox, kinds, want_dem, need_roads, on_done
-        self.want_tiles, self.tiles = want_tiles, None
+        self.want_tiles, self.tiles, self.tile_source = want_tiles, None, tile_source
         self.osm, self.roads_est, self.dem_pack, self.errors, self.cancelled = None, [], None, [], False
         self._n = 0
 
@@ -307,7 +310,7 @@ class _FetchTask(QgsTask):
                     self.errors.append("DEM download failed: %s" % exc)
             if self.want_tiles:
                 try:
-                    self.tiles = fetchers.fetch_osm_tiles(self.bbox, progress=self._tick)
+                    self.tiles = fetchers.fetch_osm_tiles(self.bbox, progress=self._tick, source=self.tile_source)
                 except fetchers.FetchError as exc:
                     self.errors.append("Basemap download failed: %s" % exc)
             return True
@@ -632,7 +635,7 @@ class SpatialPulsePlugin:
             return False
         fetchers.NOTES.clear()
         need_roads = "buildings" in kinds and "roads" not in kinds and mode == 1  # road classes for the urban estimate
-        task = _FetchTask(bbox, kinds, "dem" in want, need_roads, want_tiles="basemap" in want, on_done=
+        task = _FetchTask(bbox, kinds, "dem" in want, need_roads, want_tiles="basemap" in want, tile_source=dlg.tile_source(), on_done=
                           lambda ok, t=None: self._fetch_done(self._task, ok, bbox, kinds, mode, floors))
         self._task = task
         self._msg("Downloading in background (see QGIS task manager) / Arka planda indiriliyor...")
@@ -648,7 +651,9 @@ class SpatialPulsePlugin:
             return
         counts = {}
         if task.tiles:
-            self.tiles = task.tiles  # (c) OpenStreetMap contributors; stitched at export time
+            self.tiles = task.tiles  # stitched at export time
+            self._msg("Basemap: %s" % ("Imagery (c) Esri, Maxar, Earthstar Geographics" if task.tile_source == "esri"
+                                      else "Map data (c) OpenStreetMap contributors"))
         try:
             osm = task.osm
             if osm is not None:
@@ -672,6 +677,8 @@ class SpatialPulsePlugin:
                 for lyr, k in made:
                     self._add_layer(lyr, k)
                 self.fetch_bbox = bbox
+                if "roads" in kinds:
+                    self._msg("Roads by class: %s" % ", ".join("%s=%d" % kv for kv in sorted(fetchers.class_counts(osm["roads"]).items())))
                 self._msg("OSM downloaded (%s)%s." % (", ".join("%s:%d" % (k, len(osm[k])) for k in kinds),
                           (" heights: " + ", ".join("%s=%d" % kv for kv in sorted(counts.items()))) if counts else ""),
                           Qgis.MessageLevel.Success)
@@ -936,21 +943,21 @@ class SpatialPulsePlugin:
                 continue
             for pts in it["lines"]:
                 qg = QgsGeometry.fromPolylineXY(pts)
-                if hw in WALK_W:
-                    side.append(_buf(qg, WALK_W[hw] / 2.0))
+                if hw in fetchers.WALK_CLASSES:  # alleys, steps, paths, pedestrian streets: walkway surface, no markings
+                    side.append(_buf(qg, fetchers.road_width(hw, self._num(f, fmap, ("width",))) / 2.0))
                     continue
                 if hw in BIKE_W:
                     bike.append(_buf(qg, BIKE_W[hw] / 2.0))
                     continue
                 lanes, wv = self._num(f, fmap, ("lanes",)), self._num(f, fmap, ("width",))
-                width = wv or (lanes * 3.0 + 0.6 if lanes else ROAD_W.get(hw, 6.0))
-                width = max(3.0, min(width, 24.0))
+                width = fetchers.road_width(hw, wv, lanes)
                 ow = (_str(f, fmap, "oneway") or "no").lower() in ("yes", "1", "true", "-1")
-                asphalt.append(_buf(qg, width / 2.0))
+                bufq = _buf(qg, width / 2.0)
+                asphalt.append(bufq)
                 if hw in MAJOR and width >= 5.5:
                     side.append(_buf(qg, width / 2.0 + 2.0))
                 n = len(infos)
-                infos.append((qg, pts, width, hw in MAJOR, ow))
+                infos.append((qg, pts, width, hw in MAJOR, ow, hw, bufq))
                 for p in pts:
                     vkeys.setdefault((round(p.x() * 2), round(p.y() * 2)), set()).add(n)
         asph = _unary(asphalt)
@@ -968,7 +975,7 @@ class SpatialPulsePlugin:
 
         dashes = zebra = 0
         lamps, zblocks = [], {}
-        for n, (qg, pts, width, major, ow) in enumerate(infos):
+        for n, (qg, pts, width, major, ow, hw_n, _bq) in enumerate(infos):
             L = qg.length()
             # vertices shared with another road = junction nodes
             jn = [p for p in pts if len(vkeys.get((round(p.x() * 2), round(p.y() * 2)), ())) > 1]
@@ -976,11 +983,15 @@ class SpatialPulsePlugin:
             def near_j(pt, r):
                 return any(math.hypot(pt.x() - j.x(), pt.y() - j.y()) < r for j in jn)
 
-            if major and width >= 5.5 and L > 12.0:  # crosswalk: 3.5 m behind the junction mouth, straight section only
+            if major and fetchers.markings_allowed(hw_n, width) and L > 12.0:  # crosswalk: 3.5 m behind the junction mouth, straight section only
                 for at_end, end in ((False, pts[0]), (True, pts[-1])):
                     others = vkeys.get((round(end.x() * 2), round(end.y() * 2)), set()) - {n}
                     if not others or zebra >= MAX_ZEBRA:
                         continue
+                    ek = (round(end.x() * 2), round(end.y() * 2))
+                    dn = (pts[1].x() - pts[0].x(), pts[1].y() - pts[0].y()) if not at_end else (pts[-2].x() - pts[-1].x(), pts[-2].y() - pts[-1].y())
+                    if not all(fetchers.junction_angle_ok(dn, self._leaving(infos[m][1], ek)) for m in others):
+                        continue  # acute / overlapping junction: no crosswalk
                     span = fetchers.zebra_span(L, max(infos[m][2] for m in others) / 2.0, at_end)
                     if span is None:
                         continue
@@ -1002,9 +1013,15 @@ class SpatialPulsePlugin:
                         stripes.append((k, cut))
                     if len(stripes) < 3:
                         continue
+                    bb = QgsRectangle(stripes[0][1].boundingBox())
+                    for _k, cut in stripes[1:]:
+                        bb.combineExtentWith(cut.boundingBox())
+                    oth = _unary([infos[m][6] for m in range(len(infos)) if m != n and infos[m][6].boundingBox().intersects(bb)])
+                    if oth is not None and any(cut.intersection(oth).area() > 0.05 * cut.area() for _k, cut in stripes):
+                        continue  # stripes would overlap another road: skip the whole crossing
                     for k, cut in stripes:
                         self._emit_geom(out, "zeb%d_%d_%d" % (n, zebra, k), cut, fetchers.Z_OFF["marking"], 0.0, dem, ax, ay,
-                                        False, skirt=0.02, kind="crosswalk", follow=True)
+                                        False, skirt=fetchers.MARK_SKIRT, kind="crosswalk", follow=True)
                     zblocks.setdefault(n, []).append(span)
                     zebra += 1
             if major and width >= 11.0 and not ow and L > 30.0:  # median, cut open at junctions
@@ -1018,7 +1035,7 @@ class SpatialPulsePlugin:
                     self._emit_geom(out, "med%d" % n, med, fetchers.Z_OFF["median"], 0.0, dem, ax, ay, False, skirt=0.4, kind="median", follow=True)
                 except Exception:
                     pass
-            elif major and width >= 5.5 and not ow and L > 10.0:  # dashed centre line
+            elif major and fetchers.markings_allowed(hw_n, width) and not ow and L > 10.0:  # dashed centre line
                 d = 3.0
                 while d + 3.0 < L - 3.0 and dashes < MAX_DASH:
                     ga, gb = qg.interpolate(d), qg.interpolate(d + 3.0)
@@ -1031,7 +1048,7 @@ class SpatialPulsePlugin:
                         ln = math.hypot(dx, dy) or 1.0
                         self._emit(out, "dash%d_%d" % (n, dashes),
                                    _rect_poly((a.x() + b.x()) / 2, (a.y() + b.y()) / 2, dx / ln, dy / ln, 1.5, 0.075),
-                                   fetchers.Z_OFF["marking"], 0.0, dem, ax, ay, skirt=0.02, kind="marking", follow=True)
+                                   fetchers.Z_OFF["marking"], 0.0, dem, ax, ay, skirt=fetchers.MARK_SKIRT, kind="marking", follow=True)
                         dashes += 1
                     d += 9.0
             if major and width >= 5.5 and L > 16.0:
@@ -1052,6 +1069,15 @@ class SpatialPulsePlugin:
         if lamps:
             out.append({"id": "lamps", "kind": "lamp", "height": 0.0, "base_z": 0.0, "skirt_depth": 0.0,
                         "rings": [], "points": lamps})
+
+    @staticmethod
+    def _leaving(pts, key):
+        """Direction vector of polyline pts leaving the junction node `key` (first/last vertex or an interior one)."""
+        for i, p in enumerate(pts):
+            if (round(p.x() * 2), round(p.y() * 2)) == key:
+                q = pts[i + 1] if i + 1 < len(pts) else pts[i - 1]
+                return (q.x() - p.x(), q.y() - p.y())
+        return (0.0, 0.0)
 
     def _zone_ok(self, pt, walk, asph):
         """Lamp/tree rule (fetchers.furniture_ok): walkable zone only, not on asphalt, >= 1.5 m from buildings."""

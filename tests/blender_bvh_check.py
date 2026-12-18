@@ -57,16 +57,16 @@ def layer(name, cat, feats):
     return {"meta": {"layer_uid": name, "layer_name": name, "sanitized_name": name, "geom_category": cat}, "features": feats}
 
 
-roads = [feat("long", [strip((-250, -200), (230, 210), 8)], "asphalt", 0.08),          # 630 m diagonal across the hill
-         feat("cross", [strip((-200, 180), (240, -150), 8)], "asphalt", 0.08),
-         feat("walk", [strip((-250, -190), (230, 220), 2)], "sidewalk", 0.22),
-         feat("zeb", [rect(-100, -85, 3, 0.5, 0.8)], "crosswalk", 0.12, skirt=0.02)]
+roads = [feat("long", [strip((-250, -200), (230, 210), 8)], "asphalt", 0.15),          # 630 m diagonal across the hill
+         feat("cross", [strip((-200, 180), (240, -150), 8)], "asphalt", 0.15),
+         feat("walk", [strip((-250, -190), (230, 220), 2)], "sidewalk", 0.30),
+         feat("zeb", [rect(-100, -85, 3, 0.5, 0.8)], "crosswalk", 0.20, skirt=0.03)]
 blds = [{"id": "b%d" % i, "height": 9.0, "base_z": 0.0, "skirt_depth": 1.5, "rings": [rect(cx, cy, 14, 11, ang)],
          "height_src": "OSM_REAL", "roof_shape": shape}
         for i, (cx, cy, ang, shape) in enumerate([(-150, 20, 0.2, "flat"), (-90, -120, 1.0, "gabled"), (30, -40, 0.0, "flat"),
                                                   (150, 100, 0.6, "hipped"), (-40, 150, 0.4, "flat"), (200, -60, 0.9, "flat")])]
-parks = [feat("park", [rect(60, 60, 120, 90, 0.3), rect(60, 60, 30, 20, 0.3)[::-1]], "park", 0.18),
-         feat("curb", [rect(60, 60, 120, 0.4, 0.3)], "curb", 0.25)]
+parks = [feat("park", [rect(60, 60, 120, 90, 0.3), rect(60, 60, 30, 20, 0.3)[::-1]], "park", 0.25),
+         feat("curb", [rect(60, 60, 120, 0.4, 0.3)], "curb", 0.35)]
 layers = [layer("Bld", "building", blds), layer("Rd", "road", roads), layer("Pk", "green", parks)]
 meta = dict(center_lat=37.9, center_lon=27.1, anchor_x=0, anchor_y=0, extent_width=2 * H, extent_height=2 * H,
             extent_min_x=-H, extent_min_y=-H, has_basemap=False, has_terrain=True, timestamp=1.0)
@@ -107,16 +107,17 @@ def surface_offsets(ob):
     return out
 
 
-want = {"D5_Asphalt": 0.08, "D5_Sidewalk": 0.22, "D5_Road_Markings": 0.12, "SP_Green": 0.18}
+want = {"D5_Asphalt": 0.15, "D5_Sidewalk": 0.30, "D5_Road_Markings": 0.20, "SP_Green": 0.25}
 rd = [o for o in bpy.data.objects if o.get("sp_layer", "").startswith("SP_Rd")][0]
 pk = [o for o in bpy.data.objects if o.get("sp_layer", "").startswith("SP_Pk")][0]
 offs = surface_offsets(rd) + surface_offsets(pk)
-bad = [(o, m) for o, m in offs if abs(o - want.get(m, o)) > 0.02 and not (m == "D5_Sidewalk" and abs(o - 0.25) < 0.02)]
+bad = [(o, m) for o, m in offs if abs(o - want.get(m, o)) > 0.02 and not (m == "D5_Sidewalk" and abs(o - 0.35) < 0.02)]
 sub = [o for o, _ in offs if o < 0.0]
-fly = [o for o, _ in offs if o > 0.30]
+fly = [o for o, _ in offs if o > 0.37]
 check(len(offs) > 2000, "probed %d road/park surface points (vertices, edge midpoints, face centres)" % len(offs))
 check(not sub, "0 buried road/walk/park points (min offset %.3f m)" % min(o for o, _ in offs))
 check(not fly, "0 floating road/walk/park points (max offset %.3f m)" % max(o for o, _ in offs))
+check(min(o for o, _ in offs) >= 0.15 - 0.02 and max(o for o, _ in offs) <= 0.35 + 0.02, "all offsets inside the 0.15..0.35 m window")
 import collections
 print("  outliers by material", collections.Counter(m for _, m in bad), "range", (min([o for o, _ in bad] or [0]), max([o for o, _ in bad] or [0])))
 check(not bad, "all surfaces within 2 cm of their layer offset (%d outliers)" % len(bad))
@@ -140,7 +141,7 @@ for ob in [o for o in bpy.data.objects if o.get("sp_layer", "").startswith("SP_B
         gs += [(mw @ v.co).z for v in ter.data.vertices if sp._pip(v.co.x, v.co.y, ring)]
         gmax, gmin = max(g for g in gs if g is not None), min(g for g in gs if g is not None)
         floor = min(c.z for c in bb)
-        ok = floor >= gmax - 1e-3 and floor - gmax < 0.35 and min(c.z for c in ff) <= gmin - 1.45
+        ok = floor - gmax < 0.9 and floor >= gmax + 0.30 - 1e-3 and min(c.z for c in ff) <= gmin - 1.95
         buried += 0 if ok else 1
         print("  %s ground %.2f..%.2f body floor %.2f foundation bottom %.2f %s" % (b["id"], gmin, gmax, floor, min(c.z for c in ff), "ok" if ok else "BAD"))
     break
