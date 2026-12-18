@@ -34,21 +34,34 @@ def layer(name, cat, feats):
 
 
 cols = rows = 9  # coastal DEM: west is sea (0 m), then a 1 m / cell slope east
-z = [0.0 if i < 3 else (i - 2) * 1.0 for j in range(rows) for i in range(cols)]
+z = [0.0 if i < 3 else 120.0 + (i - 3) * 1.0 for j in range(rows) for i in range(cols)]  # Kadifekale-like hill, 1 m / 12.5 m cell
+
+
+def lin(x):  # terrain height at x (land)
+    return 120.0 + ((x + 50.0) / 12.5 - 3.0)
+
+
+def entry(x0, x1):  # fetchers.building_entry on the footprint corners
+    zs = [lin(x0), lin(x1), lin(x1), lin(x0)]
+    return max(max(zs), sum(zs) / 4 + 0.25), min(zs)
+
+
+E1, M1 = entry(10, 22)
+E2, M2 = entry(30, 42)
 terrain = {"cols": cols, "rows": rows, "min_x": -50, "max_x": 50, "min_y": -50, "max_y": 50, "z_grid": z}
 layers = [
     layer("Bld", "building", [
-        poly("flat", [sq(10, 10, 12, 10)], height=9.0, base_z=2.03, skirt=1.5, height_src="OSM_REAL", roof_shape="flat"),
-        poly("gab", [sq(30, 10, 12, 10)], height=9.0, base_z=2.03, skirt=0.0, height_src="OSM_REAL", roof_shape="gabled"),
-        poly("ski", [sq(10, 30, 12, 10)], height=9.0, base_z=2.03, skirt=0.0, height_src="OSM_REAL", roof_shape="skillion"),
+        poly("flat", [sq(10, 10, 12, 10)], height=9.0, base_z=E1 + 0.03, skirt=E1 - (M1 - 1.5), height_src="OSM_REAL", roof_shape="flat"),
+        poly("gab", [sq(30, 10, 12, 10)], height=9.0, base_z=E2 + 0.03, skirt=E2 - (M2 - 1.5), height_src="OSM_REAL", roof_shape="gabled"),
+        poly("ski", [sq(10, 30, 12, 10)], height=9.0, base_z=E1 + 0.03, skirt=E1 - (M1 - 1.5), height_src="OSM_REAL", roof_shape="skillion"),
     ]),
     layer("Rd", "road", [
-        poly("a", [sq(-10, -5, 40, 8)], "asphalt", base_z=0.04, follow=True),
-        poly("w", [sq(-10, 3, 40, 2)], "sidewalk", base_z=0.16, follow=True),
-        poly("z", [sq(5, -4, 0.5, 3)], "crosswalk", base_z=0.065, skirt=0.02, follow=True),
+        poly("a", [sq(-10, -5, 40, 8)], "asphalt", base_z=120.2, z_off=0.08, follow=True),
+        poly("w", [sq(-10, 3, 40, 2)], "sidewalk", base_z=120.2, z_off=0.22, follow=True),
+        poly("z", [sq(5, -4, 0.5, 3)], "crosswalk", base_z=120.2, z_off=0.12, skirt=0.02, follow=True),
     ]),
-    layer("Pk", "green", [poly("p", [sq(-40, 20, 20, 20)], "park", base_z=0.14, follow=True),
-                          poly("c", [sq(-40, 20, 20, 0.35)], "curb", base_z=0.18, follow=True)]),
+    layer("Pk", "green", [poly("p", [sq(-8, 20, 16, 10)], "park", base_z=120.2, z_off=0.18, follow=True),
+                          poly("c", [sq(-8, 20, 16, 0.35)], "curb", base_z=120.2, z_off=0.25, follow=True)]),
     layer("Tr", "tree", [{"id": "t", "height": 0.0, "base_z": 0.0, "skirt_depth": 0.0, "rings": [],
                           "points": [[20.0, 15.0, 5.0]], "species": "broadleaf"}]),
 ]
@@ -84,36 +97,39 @@ lf = [p for p in ter.data.polygons if p.material_index == 0]
 check(wf and all(all(ter.data.vertices[i].co.z == 0.0 for i in p.vertices) for p in wf), "water faces all at z=0 (%d)" % len(wf))
 check(lf and all(max(ter.data.vertices[i].co.z for i in p.vertices) > 0.10 for p in lf), "land faces have a vertex > 0.10 m")
 zfn = sp._state["zfn"]
-check(abs(zfn(-50, 0)) < 1e-9 and abs(zfn(50, 0) - 6.0) < 1e-4 and abs(zfn(0.0, 3.3) - zfn(0.0, 0.0)) < 1e-6, "terrain sampler matches grid")
+check(abs(zfn(-50, 0)) < 1e-9 and abs(zfn(50, 0) - 125.0) < 1e-4 and abs(zfn(0.0, 3.3) - zfn(0.0, 0.0)) < 1e-6, "terrain sampler matches grid")
 bld = [o for k, o in obs.items() if k.startswith("SP_Bld")][0]
-bot_flat = min(v.co.z for v in bld.data.vertices if 10 <= v.co.x <= 22 and 10 <= v.co.y <= 20)
-check(abs(bot_flat - (2.03 - 1.5)) < 1e-3, "foundation skirt 1.5 m below base (%.2f)" % bot_flat)
-top_flat = max(v.co.z for v in bld.data.vertices if 10 <= v.co.x <= 22 and 10 <= v.co.y <= 20)
-vz = sorted({round(v.co.z, 3) for v in bld.data.vertices if 10 <= v.co.x <= 22 and 10 <= v.co.y <= 20})
-check(abs(top_flat - (2.03 + 9.0)) < 1e-3, "flat roof parapet rim at wall top (%.3f)" % top_flat)
-check(any(abs(v - (2.03 + 9.0 - 0.35)) < 1e-3 for v in vz), "terrace floor 0.35 m below parapet")
-check(max(v.co.z for v in bld.data.vertices if 30 <= v.co.x <= 42) > 2.03 + 9.0 - 1e-3, "gabled roof present")
-sk = [v.co.z for v in bld.data.vertices if 10 <= v.co.x <= 22 and 30 <= v.co.y <= 40]
-check(max(sk) - min(sk) > 1.4 and any(abs(a - b) > 0.5 for a in sk for b in sk[:4]), "skillion slope present")
-check(len(bld.data.materials) == 7 and not [p for p in bld.data.polygons if p.use_smooth], "building flat-shaded (sharp edges)")
-
-
-def topz(tag):
-    ob = [o for k, o in obs.items() if tag in k][0]
-    return max(v.co.z for v in ob.data.vertices)
-
-
+V = bld.data.vertices
+fo = {p.material_index for p in bld.data.polygons}
+check(7 in fo and bld.data.materials[7].name == "D5_Foundation", "dark D5_Foundation slot used")
+body = [V[i].co for p in bld.data.polygons if p.material_index != 7 for i in p.vertices]
+fnd = [V[i].co for p in bld.data.polygons if p.material_index == 7 for i in p.vertices]
+bf = [c for c in body if 10 <= c.x <= 22 and 10 <= c.y <= 20]
+ff = [c for c in fnd if 10 <= c.x <= 22 and 10 <= c.y <= 20]
+tmax = max(zfn(x, y) for x in (10, 16, 22) for y in (10, 15, 20))
+check(min(c.z for c in bf) >= tmax - 1e-3, "body bottom %.2f >= highest terrain under footprint %.2f" % (min(c.z for c in bf), tmax))
+check(abs(min(c.z for c in ff) - (M1 - 1.5)) < 0.05, "foundation reaches min corner - 1.5 m (%.2f)" % min(c.z for c in ff))
+check(min(c.z for c in ff) < min(zfn(10, 10), zfn(10, 20)), "foundation goes below the low-side terrain")
+top_flat = max(c.z for c in bf)
+check(abs(top_flat - (E1 + 0.03 + 9.0)) < 1e-3, "flat roof parapet rim at wall top (%.3f)" % top_flat)
+vz = sorted({round(c.z, 3) for c in bf})
+check(any(abs(v - (E1 + 0.03 + 9.0 - 0.35)) < 1e-3 for v in vz), "terrace floor 0.35 m below parapet %s" % vz[-5:])
+check(max(c.z for c in body if 30 <= c.x <= 42) > E2 + 0.03 + 9.0 - 1e-3, "gabled roof present max=%.3f exp=%.3f" % (max(c.z for c in body if 30 <= c.x <= 42), E2 + 0.03 + 9.0))
+sk = [c.z for c in body if 10 <= c.x <= 22 and 30 <= c.y <= 40]
+check(max(sk) - min(sk) > 1.4, "skillion slope present")
+check(len(bld.data.materials) == 8 and not [p for p in bld.data.polygons if p.use_smooth], "building flat-shaded (sharp edges)")
 rd = [o for k, o in obs.items() if k.startswith("SP_Rd")][0]
 by_mat = {}
 for p in rd.data.polygons:
     for i in p.vertices:
         co = rd.data.vertices[i].co
         by_mat.setdefault(rd.data.materials[p.material_index].name, []).append((co.z, zfn(co.x, co.y)))
-off = {"D5_Asphalt": 0.04, "D5_Sidewalk": 0.16, "D5_Road_Markings": 0.065}
+off = {"D5_Asphalt": 0.08, "D5_Sidewalk": 0.22, "D5_Road_Markings": 0.12}
 for m, lst in by_mat.items():
     tops = [z - t for z, t in lst if z - t > -0.01]
     check(tops and abs(max(tops) - off[m]) < 2e-3, "%s drapes terrain+%.3f (max offset %.4f)" % (m, off[m], max(tops or [0])))
 asph = [z for z, t in by_mat["D5_Asphalt"]]
+check(min(v.co.z for v in rd.data.vertices) >= 119.5, "road min Z %.2f >= 119.5 (never Z=0)" % min(v.co.z for v in rd.data.vertices))
 check(max(asph) - min(asph) > 3.0, "asphalt follows the slope (dz=%.1f)" % (max(asph) - min(asph)))
 check(max(z - t for z, t in by_mat["D5_Asphalt"]) < max(z - t for z, t in by_mat["D5_Road_Markings"]) < max(z - t for z, t in by_mat["D5_Sidewalk"]), "strict Z ordering above terrain")
 pk = [o for k, o in obs.items() if k.startswith("SP_Pk")][0]
@@ -123,7 +139,7 @@ for p in pk.data.polygons:
         co = pk.data.vertices[i].co
         m = pk.data.materials[p.material_index].name
         pz[m] = max(pz.get(m, -9), co.z - zfn(co.x, co.y))
-check(abs(pz["SP_Green"] - 0.14) < 2e-3 and abs(pz["D5_Sidewalk"] - 0.18) < 2e-3, "park 0.14 / curb 0.18 above terrain: %s" % pz)
+check(abs(pz["SP_Green"] - 0.18) < 2e-3 and abs(pz["D5_Sidewalk"] - 0.25) < 2e-3, "park 0.18 / curb 0.25 above terrain: %s" % pz)
 tr = bpy.data.objects.get("_SP_Tree_Broadleaf")
 lp = bpy.data.objects.get("_SP_Street_Lamp")
 check(tr is not None and abs(min(v.co.z for v in tr.data.vertices)) < 1e-6, "tree origin at base (min z=0)")

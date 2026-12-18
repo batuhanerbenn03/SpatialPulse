@@ -132,7 +132,7 @@ class GeometryTests(unittest.TestCase):
 class V35LayerRuleTests(unittest.TestCase):
     def test_z_stack_is_strictly_ordered(self):
         z = fetchers.Z_OFF
-        self.assertEqual((z["asphalt"], z["marking"], z["sidewalk"], z["park"], z["curb"]), (0.04, 0.065, 0.16, 0.14, 0.18))
+        self.assertEqual((z["asphalt"], z["marking"], z["sidewalk"], z["park"], z["curb"]), (0.08, 0.12, 0.22, 0.18, 0.25))
         order = ["asphalt", "marking", "park", "sidewalk", "curb"]
         self.assertEqual(order, sorted(order, key=lambda k: z[k]))
         self.assertEqual(z["bike"], z["sidewalk"])
@@ -146,9 +146,13 @@ class V35LayerRuleTests(unittest.TestCase):
         self.assertEqual(fetchers.grid_size(1000, 1000), (101, 101))
         self.assertEqual(fetchers.grid_size(50000, 640), (192, 65))
 
-    def test_building_sits_on_lowest_corner_with_1_5_m_foundation(self):
-        self.assertEqual(fetchers.building_base([12.4, 9.8, 11.0, 15.2]), 9.8)
-        self.assertEqual(fetchers.FOUNDATION_SKIRT, 1.5)
+    def test_building_entry_is_high_side_and_foundation_reaches_below_lowest_corner(self):
+        zs = [118.0, 121.0, 119.5, 120.0]  # steep slope: the whole body must stand above the highest corner
+        entry = fetchers.building_entry(zs)
+        self.assertEqual(entry, 121.0)
+        self.assertGreaterEqual(entry, max(zs))
+        self.assertEqual(fetchers.foundation_depth(zs, entry), 4.5)  # 121 -> 118 - 1.5
+        self.assertEqual(fetchers.building_entry([5.0, 5.0, 5.0]), 5.25)  # flat ground: mean + 0.25 m
 
     def test_heights_are_clamped_unless_user_verified(self):
         self.assertEqual(fetchers.clamp_height(400, "OSM_REAL"), 120.0)

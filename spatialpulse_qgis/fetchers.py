@@ -524,7 +524,7 @@ def should_mark_verified(changed_names, current_src, locked):
 
 # ------------------------------------------------------------ v3.5 layer / crossing rules (pure, unit-tested)
 # Z of each TOP surface above the DEM (m). Strict stack: terrain < asphalt < markings < park < sidewalk < curb.
-Z_OFF = {"asphalt": 0.04, "marking": 0.065, "park": 0.14, "sidewalk": 0.16, "bike": 0.16, "median": 0.16, "curb": 0.18}
+Z_OFF = {"asphalt": 0.08, "marking": 0.12, "park": 0.18, "sidewalk": 0.22, "bike": 0.22, "median": 0.22, "curb": 0.25}
 SEA_LEVEL = 0.10  # DEM cells <= this are sea: flattened to 0.0 m and given D5_Water INSIDE the terrain mesh (no separate plane)
 FOUNDATION_SKIRT, HEIGHT_MIN, HEIGHT_MAX = 1.5, 3.0, 120.0
 ZEBRA_SETBACK, STRIPE_W, STRIPE_PITCH, ZEBRA_LEN = 3.5, 0.5, 1.0, 3.0
@@ -560,9 +560,15 @@ def grid_size(width, height, step=10.0, lo=64, hi=192):
     return f(width), f(height)
 
 
-def building_base(zs):
-    """Building ground level = lowest footprint-corner DEM (the foundation skirt hides the rest of the slope)."""
-    return min(zs)
+def building_entry(zs):
+    """Visible ground-floor level of a building: the HIGH side of the footprint (max corner), or mean + 0.25 m on flat
+    ground. The whole body therefore stands above the terrain; the dark foundation block fills the gap below it."""
+    return max(max(zs), sum(zs) / len(zs) + 0.25)
+
+
+def foundation_depth(zs, entry):
+    """Foundation block height: from the entry level down to FOUNDATION_SKIRT below the LOWEST corner."""
+    return round(entry - (min(zs) - FOUNDATION_SKIRT), 2)
 
 
 def clamp_height(h, src):

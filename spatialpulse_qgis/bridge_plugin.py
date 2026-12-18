@@ -875,7 +875,7 @@ class SpatialPulsePlugin:
         if not rings:
             return
         base_z, sk = 0.0, 0.0
-        if dem and not extra.get("follow"):
+        if dem:
             outer = poly[0]
             if skirt == "foundation":  # every corner of the footprint is sampled
                 zs = [z for z in (dem.z(p.x(), p.y()) for p in outer) if z is not None]
@@ -883,8 +883,9 @@ class SpatialPulsePlugin:
                 step = max(1, len(outer) // 16)
                 zs = [z for z in (dem.z(p.x(), p.y()) for p in outer[::step]) if z is not None]
             if zs:
-                if skirt == "foundation":
-                    base_z, sk = round(fetchers.building_base(zs), 2), fetchers.FOUNDATION_SKIRT
+                if skirt == "foundation":  # entry = high side; dark foundation block down to min corner - 1.5 m
+                    base_z = round(fetchers.building_entry(zs), 2)
+                    sk = fetchers.foundation_depth(zs, base_z)
                 else:
                     base_z = round(sum(zs) / len(zs), 2)
                     if skirt == "auto":
@@ -894,6 +895,8 @@ class SpatialPulsePlugin:
         if isinstance(skirt, float):
             sk = skirt
         d = {"id": fid, "height": height, "base_z": round(base_z + base_off, 2), "skirt_depth": sk, "rings": rings}
+        if extra.get("follow"):  # Blender: top = terrain(x, y) + z_off per vertex; base_z (local DEM mean + offset) = flat fallback
+            d["z_off"] = base_off
         d.update(extra)
         out.append(d)
 

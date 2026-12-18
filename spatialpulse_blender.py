@@ -24,7 +24,7 @@ from mathutils import Matrix, Vector
 
 BRIDGE_JSON = os.path.join(tempfile.gettempdir(), "spatialpulse_bridge.json")
 BRIDGE_PNG = os.path.join(tempfile.gettempdir(), "spatialpulse_basemap.png")
-SEA_LEVEL, PARAPET_H, PARAPET_T, FOLLOW_STEP = 0.10, 0.35, 0.25, 8.0  # SEA_LEVEL mirrors fetchers.SEA_LEVEL
+SEA_LEVEL, PARAPET_H, PARAPET_T, FOLLOW_STEP = 0.10, 0.35, 0.25, 4.0  # SEA_LEVEL mirrors fetchers.SEA_LEVEL
 COLL = "SpatialPulse_Import"
 SUN = "SpatialPulse_Sun"
 TREE_TPL = "_SP_Tree_Broadleaf"
@@ -42,8 +42,8 @@ LEGEND = ("USER_VERIFIED", "OSM_REAL", "SAT_GHSL_DSM", "URBAN_EST", "DEFAULT_6M"
 
 # building / road material slots (material_index)
 BLD_MATS = ("D5_Wall_Plaster", "D5_Wall_Brick", "D5_Roof_Tiles", "D5_Roof_Concrete", "D5_Window_Glass",
-            "D5_Window_Frame", "D5_Balcony")
-M_PLASTER, M_BRICK, M_TILES, M_CONC, M_GLASS, M_FRAME, M_BALC = range(7)
+            "D5_Window_Frame", "D5_Balcony", "D5_Foundation")
+M_PLASTER, M_BRICK, M_TILES, M_CONC, M_GLASS, M_FRAME, M_BALC, M_FOUND = range(8)
 ROAD_MATS = ("D5_Asphalt", "D5_Road_Markings", "D5_Sidewalk", "D5_BikeLane", "D5_Median_Grass")
 ROAD_IDX = {"asphalt": 0, "marking": 1, "crosswalk": 1, "sidewalk": 2, "bike": 3, "median": 4, "park": 0, "curb": 1}
 ROOF_MAP = {"gabled": "gabled", "gambrel": "gabled", "mansard": "hipped", "saltbox": "gabled", "skillion": "skillion", "hipped": "hipped",
@@ -138,6 +138,7 @@ _SIMPLE = {
     "D5_BikeLane": ((0.55, 0.14, 0.10), (0.45, 0.10, 0.08), 50.0, 0.80, 0.0, 0.10),
     "D5_Median_Grass": ((0.12, 0.32, 0.08), (0.20, 0.42, 0.12), 80.0, 1.00, 0.0, 0.40),
     "D5_Window_Frame": ((0.08, 0.08, 0.09), (0.14, 0.14, 0.15), 20.0, 0.40, 0.6, 0.0),
+    "D5_Foundation": ((0.16, 0.16, 0.17), (0.11, 0.11, 0.12), 6.0, 0.85, 0.0, 0.4),
     "D5_Street_Metal": ((0.12, 0.13, 0.14), (0.20, 0.20, 0.22), 30.0, 0.35, 0.9, 0.05),
 }
 # name: (brick, brick2, mortar, brick width, row height, vertical-wall mapping)
@@ -437,7 +438,7 @@ def _build_poly(bm_main, rings, z0, total_h, ground_z=None, mat=0, roof=None, zf
         bmesh.ops.translate(bm, vec=up, verts=[g for g in ext["geom"] if isinstance(g, bmesh.types.BMVert)])
         shape, rh, rmat = roof if roof else ("flat", 0.0, mat)
         ztop = z0 + total_h
-        top = [f for f in bm.faces if all(abs(v.co.z - ztop) < 1e-6 for v in f.verts)] if total_h > 0 else []
+        top = [f for f in bm.faces if all(abs(v.co.z - ztop) < 1e-3 for v in f.verts)] if total_h > 0 else []
         for f in bm.faces:
             f.material_index = mat
         for f in top:
@@ -701,10 +702,12 @@ def _make_zfn():
     """terrain(x, y) sampler over SP_Terrain's own triangles (a-b-c / a-c-d); 0.0 when there is no terrain."""
     ob = bpy.data.objects.get("SP_Terrain")
     if ob is None or not ob.get("sp_cols"):
-        return lambda x, y: 0.0
+        return None  # no terrain: draped features fall back to their flat base_z (local DEM mean + offset)
     cols, rows = int(ob["sp_cols"]), int(ob["sp_rows"])
     x0, y0, x1, y1 = ob["sp_bounds"]
-    zs = [v.co.z for v in ob.data.vertices]
+    mw = ob.matrix_world  # world Z (a moved/scaled terrain object must not drop the roads to Z=0)
+    sz, wz = mw.to_scale().z, mw.translation.z
+    zs = [v.co.z * sz + wz for v in ob.data.vertices]
     dx, dy = (x1 - x0) / max(cols - 1, 1) or 1.0, (y1 - y0) / max(rows - 1, 1) or 1.0
 
     def zfn(x, y):
@@ -715,6 +718,19 @@ def _make_zfn():
         za, zb, zc, zd = zs[j * cols + i], zs[j * cols + i + 1], zs[(j + 1) * cols + i + 1], zs[(j + 1) * cols + i]
         return za + fx * (zb - za) + fy * (zc - zb) if fx >= fy else za + fx * (zc - zd) + fy * (zd - za)
     return zfn
+
+
+def _drape(bm_main, f, mat):
+    """Road/park slab: draped on the terrain when possible, else flat at base_z (never silently dropped to Z=0)."""
+    bz, skirt = f.get("base_z", 0.0), f.get("skirt_depth", 0.0)
+    zfn = _state["zfn"] if f.get("follow") else None
+    if zfn is not None:
+        try:
+            _build_poly(bm_main, f["rings"], bz - skirt, f["height"] + skirt, bz, mat, None, zfn=zfn, z_off=f.get("z_off", bz))
+            return
+        except Exception as exc:
+            print("SpatialPulse drape failed, flat fallback:", exc)
+    _build_poly(bm_main, f["rings"], bz - skirt, f["height"] + skirt, bz, mat, None)
 
 
 def _link_instance(coll, tag, name, tpl, loc, scale=1.0, rot=0.0):
@@ -784,8 +800,9 @@ def _build_layer(meta, feats, coll, sc):
                 shape, rh, wall = _roof_params(f, rings)
                 bz, skirt = f.get("base_z", 0.0), f.get("skirt_depth", 0.0)
                 mat = M_BRICK if "brick" in str(f.get("material") or "").lower() else M_PLASTER
-                _build_poly(bm_main, rings, bz - skirt, wall + skirt, bz, mat,
-                            (shape, rh, M_TILES if shape != "flat" else M_CONC))
+                if skirt > 0.01:  # dark foundation block: min corner - 1.5 m up to the entry level; body stands above it
+                    _build_poly(bm_main, rings, bz - skirt, skirt, bz, M_FOUND, None)
+                _build_poly(bm_main, rings, bz, wall, bz, mat, (shape, rh, M_TILES if shape != "flat" else M_CONC))
                 if want:
                     _facade(bm_main, rings, bz, wall, party[i])
                 bm_main.faces.ensure_lookup_table()
@@ -812,10 +829,7 @@ def _build_layer(meta, feats, coll, sc):
                     i += 1
                 continue
             try:
-                bz, skirt = f.get("base_z", 0.0), f.get("skirt_depth", 0.0)
-                _build_poly(bm_main, f["rings"], bz - skirt, f["height"] + skirt, bz,
-                            ROAD_IDX.get(f.get("kind", "asphalt"), 0), None,
-                            zfn=_state["zfn"] if f.get("follow") else None, z_off=bz)
+                _drape(bm_main, f, ROAD_IDX.get(f.get("kind", "asphalt"), 0))
             except Exception:
                 continue
     else:
@@ -824,9 +838,7 @@ def _build_layer(meta, feats, coll, sc):
                                                            _pbr("D5_Sidewalk")]  # slot 1: stone park curb
         for f in feats:
             try:
-                bz, skirt = f.get("base_z", 0.0), f.get("skirt_depth", 0.0)
-                _build_poly(bm_main, f["rings"], bz - skirt, f["height"] + skirt, bz, ROAD_IDX.get(f.get("kind"), 0) if cat == "green" else 0, None,
-                            zfn=_state["zfn"] if f.get("follow") else None, z_off=bz)
+                _drape(bm_main, f, ROAD_IDX.get(f.get("kind"), 0) if cat == "green" else 0)
             except Exception:
                 continue
     me = bpy.data.meshes.new(tag)
