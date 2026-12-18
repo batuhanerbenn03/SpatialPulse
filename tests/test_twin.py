@@ -233,6 +233,27 @@ class NetTests(unittest.TestCase):
         with self.assertRaises(twin.FetchError):
             twin.fetch_photo(dict(ph[0], url=ph[0]["url"].replace("PANO1", "X")), d)  # grey placeholder rejected
 
+    def test_max_photos_quota_brake(self):
+        photo = {"id": "q", "lat": 38.42972, "lon": 27.1300, "heading": 5.0, "src": "KartaView",
+                 "url": "http://127.0.0.1:%d/img.jpg" % self.ok.server_port}
+        road = {"gtype": "LineString", "coords": [(27.1295, 38.4295), (27.1356, 38.4295)], "props": {}}
+        its = [{"gtype": "Polygon", "coords": [square(27.13 + i * 0.0001 * 1.0, 38.43)], "props": {}} for i in range(1)]
+        its = [{"gtype": "Polygon", "coords": [[(x + i * 0.0003, y) for x, y in square(27.13, 38.43)]], "props": {}} for i in range(6)]
+        src = lambda view: [dict(photo, lon=view["lon"], lat=view["lat"] - 0.0002, id="p%.5f" % view["lon"])]
+        chain = self.chain()[1:]
+        st = twin.enrich_buildings(its, [road], [src], chain, max_photos=2)
+        self.assertEqual(st["photos"], 2)
+        self.assertLessEqual(st["verified"], 2)
+        self.assertEqual(len([e for e in _H.log if e[0] == "GET" and e[1].startswith("/img.jpg")]), 2)  # only 2 downloads happened
+        self.assertEqual(twin.enrich_buildings(its, [road], [src], chain, max_photos=0)["photos"], 0)
+
+    def test_empty_google_key_uses_free_sources_silently(self):
+        with mock.patch.object(twin, "_http_json", side_effect=AssertionError("google must not be called")):
+            with mock.patch.object(twin, "kartaview_nearby", return_value=[]):
+                srcs = twin.build_sources("", "")  # blank key: KartaView only (+Mapillary with a token), no Google call
+                self.assertEqual(len(srcs), 1)
+                self.assertEqual(srcs[0]({"lat": 38.43, "lon": 27.13, "heading": 0.0}), [])
+
     def test_source_order_google_first_then_kartaview(self):
         srcs = twin.build_sources("K", "")
         self.assertEqual(len(srcs), 2)

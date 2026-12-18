@@ -237,7 +237,7 @@ for terrain_on in (True, False):
     except Exception as exc:
         ok, log = False, [("EXC", repr(exc))]
     labels = [t for n_, t in log if n_ == "label" and t]
-    check(ok and any(str(t).startswith("v5.1.0 | DEM: " + ("OK" if terrain_on else "--")) for t in labels) and len(log) > 25,
+    check(ok and any(str(t).startswith("v5.1.1 | DEM: " + ("OK" if terrain_on else "--")) for t in labels) and len(log) > 25,
           "panel draw() complete, terrain=%s (%d widget calls)" % (terrain_on, len(log)))
 
 # ---- concave (L / U shaped) buildings x every roof type x {no terrain, flat terrain, hill}: the roof must stay a clean

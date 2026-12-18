@@ -258,6 +258,15 @@ class FetchDialog(QDialog):
         gbtn.clicked.connect(lambda *_: QDesktopServices.openUrl(QUrl("https://console.cloud.google.com/google/maps-apis/credentials")))
         tl.addWidget(self.twin_google)
         tl.addWidget(gbtn)
+        self.twin_max = QSpinBox()
+        self.twin_max.setRange(5, 250)
+        self.twin_max.setValue(40)
+        self.twin_max.setPrefix("Maks. Cephe Fotoğrafı Limiti: ")
+        tl.addWidget(self.twin_max)
+        warn = QLabel("Not: Google Street View API aylık $200 ücretsiz kredi sunar; kota aşımını önlemek için limit koyulmuştur. "
+                      "Anahtar girilmezse %100 ücretsiz KartaView/Mapillary kullanılır.")
+        warn.setWordWrap(True)
+        tl.addWidget(warn)
         self.twin_mapillary = QLineEdit(str(st.value("SpatialPulse/twin/mapillary", "") or ""))
         self.twin_mapillary.setPlaceholderText("Mapillary token (ücretsiz, isteğe bağlı) - KartaView anahtarsız")
         tl.addWidget(self.twin_mapillary)
@@ -299,7 +308,7 @@ class FetchDialog(QDialog):
         st.setValue("SpatialPulse/twin/streetview_key", self.twin_google.text().strip())
         primary = self.PROVIDERS[self.twin_primary.currentIndex()]
         return {"chain": twin.build_chain(primary, keys), "mapillary": self.twin_mapillary.text().strip(),
-                "google": self.twin_google.text().strip()}
+                "google": self.twin_google.text().strip(), "max_photos": self.twin_max.value()}
 
     def ml_enabled(self):
         return self.ml_cb.isChecked()
@@ -444,7 +453,7 @@ class _FetchTask(QgsTask):
                     fns = twin.build_sources(cfg.get("google", ""), cfg.get("mapillary", ""))
                     todo = fetchers.drop_intersecting(self.osm["buildings"], self.skip_rings)  # official footprints win
                     self.twin_stats = twin.enrich_buildings(todo, roads or [], fns, cfg["chain"], self.cache_dir,
-                                                            cancel=self.isCanceled, log=lambda m: len(self.errors) < 8 and self.errors.append("Twin: " + m[:160]))
+                                                            cancel=self.isCanceled, max_photos=cfg.get("max_photos"), log=lambda m: len(self.errors) < 8 and self.errors.append("Twin: " + m[:160]))
                 except Exception as exc:
                     self.errors.append("Digital twin skipped, v4.3 data kept: %s" % exc)
             return True

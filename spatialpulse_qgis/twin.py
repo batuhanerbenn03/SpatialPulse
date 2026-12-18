@@ -491,16 +491,18 @@ def read_frame(jpeg, chain, area_m2, log=None):
     return fixed, name
 
 
-def enrich_buildings(items, roads, sources, chain, cache_dir=None, cancel=None, log=None, max_n=MAX_TWIN, slope_fn=None):
+def enrich_buildings(items, roads, sources, chain, cache_dir=None, cancel=None, log=None, max_n=MAX_TWIN, slope_fn=None, max_photos=None):
     """OSM building items (parse_overpass shape) -> twin props for buildings whose street photo + VLM pass both stages.
     sources: callables source(view) -> photo list (build_sources / nearby_source). Returns {verified, tried, skipped}. Order: biggest footprints first."""
     road_lines = [it["coords"] for it in roads if it["gtype"] == "LineString"]
     cand = [(ring_area_m2(it["coords"][0]), it) for it in items if it["gtype"] == "Polygon"]
     cand.sort(key=lambda t: -t[0])
-    stats = {"verified": 0, "tried": 0, "skipped": 0}
+    stats = {"verified": 0, "tried": 0, "skipped": 0, "photos": 0}
     fails = [0] * len(sources)  # a source that errors 3 times in a row (bad key, quota) is switched off for this run
     for area, it in cand[:max_n]:
         if cancel and cancel():
+            break
+        if max_photos is not None and stats["photos"] >= max_photos:  # quota brake: no further photo downloads
             break
         view = facade_view(it["coords"][0], road_lines)
         if view is None:
@@ -526,7 +528,9 @@ def enrich_buildings(items, roads, sources, chain, cache_dir=None, cancel=None, 
             if not photo:
                 stats["skipped"] += 1
                 continue
-            vlm, _ = vlm_read(fetch_photo(photo, cache_dir), chain, log)
+            img = fetch_photo(photo, cache_dir)
+            stats["photos"] += 1
+            vlm, _ = vlm_read(img, chain, log)
             p = it["props"]
             kh = p.get("height")
             kl = p.get("building_levels")
