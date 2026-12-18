@@ -146,13 +146,34 @@ class V35LayerRuleTests(unittest.TestCase):
         self.assertEqual(fetchers.grid_size(1000, 1000), (101, 101))
         self.assertEqual(fetchers.grid_size(50000, 640), (192, 65))
 
-    def test_building_body_starts_030_above_highest_terrain_foundation_2m_below_lowest(self):
+    def test_building_is_one_mass_no_plinth_no_underground(self):
         zs = [118.0, 121.0, 119.5, 120.0]
-        entry = fetchers.building_entry(zs)
-        self.assertAlmostEqual(entry, 121.30)
-        self.assertGreaterEqual(entry - max(zs), 0.30 - 1e-9)
-        self.assertEqual(fetchers.foundation_depth(zs, entry), 5.3)  # 121.30 -> 118 - 2.0
-        self.assertAlmostEqual(fetchers.building_entry([5.0, 5.0, 5.0]), 5.30)  # flat ground too
+        self.assertEqual(fetchers.roof_level(zs, 9.0), 130.0)  # highest terrain + real height, nothing added
+        self.assertEqual(fetchers.building_base(zs), 118.0)  # QGIS-only fallback: lowest terrain, no skirt
+        for gone in ("FOUNDATION_SKIRT", "BUILDING_CLEARANCE", "building_entry", "foundation_depth"):
+            self.assertFalse(hasattr(fetchers, gone), gone)
+
+    def test_bicubic_upsample_is_smooth_exact_on_planes_and_keeps_nodes(self):
+        cols = rows = 5
+        plane = [2.0 * i + 0.5 * j + 10 for j in range(rows) for i in range(cols)]
+        z2, c2, r2 = fetchers.bicubic_upsample(plane, cols, rows, 2)
+        self.assertEqual((c2, r2), (9, 9))
+        for J in range(r2):
+            for I in range(c2):
+                self.assertAlmostEqual(z2[J * c2 + I], 2.0 * I / 2 + 0.5 * J / 2 + 10, places=9)
+        bump = [0.0] * 25
+        bump[12] = 4.0
+        zb, cb, rb = fetchers.bicubic_upsample(bump, 5, 5, 3)
+        self.assertEqual(zb[6 * cb + 6], 4.0)  # node preserved
+        self.assertTrue(all(0.0 <= v <= 4.0 for v in zb))  # no overshoot / negative ringing
+        self.assertLess(max(abs(zb[6 * cb + 6 + d] - zb[6 * cb + 6 + d + 1]) for d in range(-3, 3)), 4.0)  # no cliff steps
+
+    def test_upsample_factor_targets_5m_cells_and_caps_vertices(self):
+        self.assertEqual(fetchers.upsample_factor(100, 100, 10.0), 2)
+        self.assertEqual(fetchers.upsample_factor(50, 50, 30.0), 6)
+        self.assertEqual(fetchers.upsample_factor(100, 100, 4.0), 1)
+        k = fetchers.upsample_factor(192, 192, 30.0)
+        self.assertLessEqual(((192 - 1) * k + 1) ** 2, 120000)
 
     def test_road_widths_per_class_and_narrow_roads_get_no_markings(self):
         w = fetchers.road_width

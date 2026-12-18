@@ -2,7 +2,7 @@
 bl_info = {
     "name": "SpatialPulse - QGIS Live Bridge",
     "author": "SpatialPulse Contributors",
-    "version": (4, 0, 0),
+    "version": (4, 1, 0),
     "blender": (5, 3, 0),
     "location": "3D Viewport > N-Panel > SpatialPulse",
     "description": "QGIS to Blender bridge: buildings, roofs, facades, roads, trees, water, DEM terrain, D5 PBR materials, "
@@ -25,7 +25,6 @@ from mathutils import Matrix, Vector
 BRIDGE_JSON = os.path.join(tempfile.gettempdir(), "spatialpulse_bridge.json")
 BRIDGE_PNG = os.path.join(tempfile.gettempdir(), "spatialpulse_basemap.png")
 SEA_LEVEL, PARAPET_H, PARAPET_T, FOLLOW_STEP = 0.10, 0.35, 0.25, 4.0  # SEA_LEVEL mirrors fetchers.SEA_LEVEL
-BUILD_CLEAR, FOUND_BELOW = 0.30, 2.0  # body starts 0.30 m above the highest terrain; foundation to 2.0 m below the lowest
 # mirrors fetchers.Z_OFF (tested for equality); the JSON z_off wins, this is the fallback by feature kind
 Z_OFF = {"asphalt": 0.15, "marking": 0.20, "park": 0.25, "sidewalk": 0.30, "bike": 0.30, "median": 0.30, "curb": 0.35,
          "crosswalk": 0.20}
@@ -46,8 +45,8 @@ LEGEND = ("USER_VERIFIED", "OSM_REAL", "SAT_GHSL_DSM", "URBAN_EST", "DEFAULT_6M"
 
 # building / road material slots (material_index)
 BLD_MATS = ("D5_Wall_Plaster", "D5_Wall_Brick", "D5_Roof_Tiles", "D5_Roof_Concrete", "D5_Window_Glass",
-            "D5_Window_Frame", "D5_Balcony", "D5_Foundation")
-M_PLASTER, M_BRICK, M_TILES, M_CONC, M_GLASS, M_FRAME, M_BALC, M_FOUND = range(8)
+            "D5_Window_Frame", "D5_Balcony")
+M_PLASTER, M_BRICK, M_TILES, M_CONC, M_GLASS, M_FRAME, M_BALC = range(7)
 ROAD_MATS = ("D5_Asphalt", "D5_Road_Markings", "D5_Sidewalk", "D5_BikeLane", "D5_Median_Grass")
 ROAD_IDX = {"asphalt": 0, "marking": 1, "crosswalk": 1, "sidewalk": 2, "bike": 3, "median": 4, "park": 0, "curb": 1}
 ROOF_MAP = {"gabled": "gabled", "gambrel": "gabled", "mansard": "hipped", "saltbox": "gabled", "skillion": "skillion", "hipped": "hipped",
@@ -142,7 +141,6 @@ _SIMPLE = {
     "D5_BikeLane": ((0.55, 0.14, 0.10), (0.45, 0.10, 0.08), 50.0, 0.80, 0.0, 0.10),
     "D5_Median_Grass": ((0.12, 0.32, 0.08), (0.20, 0.42, 0.12), 80.0, 1.00, 0.0, 0.40),
     "D5_Window_Frame": ((0.08, 0.08, 0.09), (0.14, 0.14, 0.15), 20.0, 0.40, 0.6, 0.0),
-    "D5_Foundation": ((0.16, 0.16, 0.17), (0.11, 0.11, 0.12), 6.0, 0.85, 0.0, 0.4),
     "D5_Street_Metal": ((0.12, 0.13, 0.14), (0.20, 0.20, 0.22), 30.0, 0.35, 0.9, 0.05),
 }
 # name: (brick, brick2, mortar, brick width, row height, vertical-wall mapping)
@@ -489,7 +487,7 @@ def _split_on_terrain(bm, zfn):
     bmesh.ops.triangulate(bm, faces=list(bm.faces))
 
 
-def _build_poly(bm_main, rings, z0, total_h, ground_z=None, mat=0, roof=None, zfn=None, z_off=0.0):
+def _build_poly(bm_main, rings, z0, total_h, ground_z=None, mat=0, roof=None, zfn=None, z_off=0.0, drape=None):
     """Isolated bmesh: triangle_fill -> drop courtyard triangles -> dissolve -> extrude (+roof) -> into bm_main.
     roof = (shape, roof_height, roof_material) or None (flat top gets the roof material too)."""
     rings = [r for r in (_clean_ring(r) for r in rings) if len(r) >= 3]
@@ -552,11 +550,27 @@ def _build_poly(bm_main, rings, z0, total_h, ground_z=None, mat=0, roof=None, zf
                 except ValueError:
                     pass
             return
-        for v in bm.verts:
-            v.co.z = z0
-        ext = bmesh.ops.extrude_face_region(bm, geom=list(bm.faces))
-        up = Vector((0.0, 0.0, total_h))
-        bmesh.ops.translate(bm, vec=up, verts=[g for g in ext["geom"] if isinstance(g, bmesh.types.BMVert)])
+        if drape is not None:  # building: ONE mass, walls start exactly on the terrain (no plinth, nothing underground)
+            bmesh.ops.triangulate(bm, faces=list(bm.faces))
+            _split_on_terrain(bm, drape)
+            for v in bm.verts:
+                v.co.z = drape(v.co.x, v.co.y)
+            ext = bmesh.ops.extrude_face_region(bm, geom=list(bm.faces))
+            new_v = {g for g in ext["geom"] if isinstance(g, bmesh.types.BMVert)}
+            for v in new_v:
+                v.co.z = z0 + total_h  # roof level = highest terrain + real height
+            floor = [f for f in bm.faces if not any(v in new_v for v in f.verts)]
+            if floor:  # open bottom: a floor coplanar with the terrain would z-fight with it
+                bmesh.ops.delete(bm, geom=floor, context='FACES_ONLY')
+            roofs = [f for f in bm.faces if all(v in new_v for v in f.verts)]
+            if len(roofs) > 1:
+                bmesh.ops.dissolve_faces(bm, faces=roofs, use_verts=True)
+        else:
+            for v in bm.verts:
+                v.co.z = z0
+            ext = bmesh.ops.extrude_face_region(bm, geom=list(bm.faces))
+            up = Vector((0.0, 0.0, total_h))
+            bmesh.ops.translate(bm, vec=up, verts=[g for g in ext["geom"] if isinstance(g, bmesh.types.BMVert)])
         shape, rh, rmat = roof if roof else ("flat", 0.0, mat)
         ztop = z0 + total_h
         top = [f for f in bm.faces if all(abs(v.co.z - ztop) < 1e-3 for v in f.verts)] if total_h > 0 else []
@@ -763,6 +777,52 @@ def _new_object(name, me, coll, tag, mat=None):
 
 
 # ----------------------------------------------------------------- import
+def _upsample_k(cols, rows, cell, target=5.0, max_verts=120000):  # mirrors fetchers.upsample_factor (tested equal)
+    k = max(1, round(cell / target))
+    while k > 1 and ((cols - 1) * k + 1) * ((rows - 1) * k + 1) > max_verts:
+        k -= 1
+    return k
+
+
+def _cr(p0, p1, p2, p3, t):
+    v = 0.5 * (2 * p1 + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (-p0 + 3 * p1 - 3 * p2 + p3) * t ** 3)
+    return min(max(v, min(p0, p1, p2, p3)), max(p0, p1, p2, p3))
+
+
+def _upsample(z, cols, rows, k):  # mirrors fetchers.bicubic_upsample (tested equal)
+    if k <= 1:
+        return list(z), cols, rows
+    C, R = (cols - 1) * k + 1, (rows - 1) * k + 1
+
+    def g0(i, j):  # in-range row j; linear extrapolation beyond the left/right edge (planes stay planes at the border)
+        r = j * cols
+        if i < 0:
+            return 2 * z[r] - z[r + 1]
+        if i >= cols:
+            return 2 * z[r + cols - 1] - z[r + cols - 2]
+        return z[r + i]
+
+    def g(i, j):
+        if j < 0:
+            return 2 * g0(i, 0) - g0(i, 1)
+        if j >= rows:
+            return 2 * g0(i, rows - 1) - g0(i, rows - 2)
+        return g0(i, j)
+    out = [0.0] * (C * R)
+    for J in range(R):
+        j, fy = divmod(J, k)
+        fy /= k
+        for I in range(C):
+            i, fx = divmod(I, k)
+            fx /= k
+            if fx == 0.0 and fy == 0.0:
+                out[J * C + I] = g(i, j)
+            else:
+                out[J * C + I] = _cr(*[_cr(g(i - 1, jj), g(i, jj), g(i + 1, jj), g(i + 2, jj), fx)
+                                       for jj in (j - 1, j, j + 1, j + 2)], fy)
+    return out, C, R
+
+
 def _build_ground(meta, data, coll):
     ext = (meta.get("extent_min_x", 0.0), meta.get("extent_min_y", 0.0),
            max(meta.get("extent_width", 0.0), 1e-6), max(meta.get("extent_height", 0.0), 1e-6))
@@ -775,6 +835,9 @@ def _build_ground(meta, data, coll):
         cols, rows, z = terr["cols"], terr["rows"], terr["z_grid"]
         dx = (terr["max_x"] - terr["min_x"]) / max(cols - 1, 1)
         dy = (terr["max_y"] - terr["min_y"]) / max(rows - 1, 1)
+        k = _upsample_k(cols, rows, min(dx, dy))
+        z, cols, rows = _upsample(z, cols, rows, k)  # bicubic: a 30 m DEM becomes a smooth ~5 m surface
+        dx, dy = dx / k, dy / k
         z = [0.0 if v <= SEA_LEVEL else v for v in z]  # sea cells flattened to exactly 0.0 m
         verts = [(terr["min_x"] + i * dx, terr["min_y"] + j * dy, z[j * cols + i])
                  for j in range(rows) for i in range(cols)]
@@ -791,6 +854,7 @@ def _build_ground(meta, data, coll):
         me.materials.append(mat)
         me.materials.append(_pbr("D5_Water"))
         me.polygons.foreach_set("material_index", water)
+        me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))  # shade_smooth (backface culling left untouched)
         _planar_uv(me, *ext)
         ob = _new_object("SP_Terrain", me, coll, "SP_Terrain")
         ob["sp_cols"], ob["sp_rows"] = cols, rows
@@ -923,14 +987,11 @@ def _build_layer(meta, feats, coll, sc):
                 shape, rh, wall = _roof_params(f, rings)
                 bz, skirt = f.get("base_z", 0.0), f.get("skirt_depth", 0.0)
                 zfn = _state["zfn"]
-                if zfn is not None:  # sit on the REAL SP_Terrain surface (QGIS DEM samples may be missing/offset)
-                    zmin, zmax = _footprint_range(rings[0])
-                    bz = zmax + BUILD_CLEAR  # body never below the highest terrain point under the footprint
-                    skirt = bz - (zmin - FOUND_BELOW)  # closed D5_Foundation block down to 2 m under the lowest point
+                if zfn is not None:  # real SP_Terrain: roof = highest terrain + height, walls hug the terrain below
+                    bz = _footprint_range(rings[0])[1]
                 mat = M_BRICK if "brick" in str(f.get("material") or "").lower() else M_PLASTER
-                if skirt > 0.01:  # dark foundation block: min corner - 1.5 m up to the entry level; body stands above it
-                    _build_poly(bm_main, rings, bz - skirt, skirt, bz, M_FOUND, None)
-                _build_poly(bm_main, rings, bz, wall, bz, mat, (shape, rh, M_TILES if shape != "flat" else M_CONC))
+                _build_poly(bm_main, rings, bz, wall, bz, mat, (shape, rh, M_TILES if shape != "flat" else M_CONC),
+                            drape=zfn)
                 if want:
                     _facade(bm_main, rings, bz, wall, party[i])
                 bm_main.faces.ensure_lookup_table()

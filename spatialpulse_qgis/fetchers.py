@@ -528,7 +528,7 @@ def should_mark_verified(changed_names, current_src, locked):
 # Z of each TOP surface above the DEM (m). Strict stack: terrain < asphalt < markings < park < sidewalk < curb.
 Z_OFF = {"asphalt": 0.15, "marking": 0.20, "park": 0.25, "sidewalk": 0.30, "bike": 0.30, "median": 0.30, "curb": 0.35}
 SEA_LEVEL = 0.10  # DEM cells <= this are sea: flattened to 0.0 m and given D5_Water INSIDE the terrain mesh (no separate plane)
-FOUNDATION_SKIRT, BUILDING_CLEARANCE, HEIGHT_MIN, HEIGHT_MAX = 2.0, 0.30, 3.0, 120.0
+HEIGHT_MIN, HEIGHT_MAX = 3.0, 120.0
 MARK_SKIRT, ZEBRA_MIN_CENTER = 0.03, 4.5
 ZEBRA_SETBACK, STRIPE_W, STRIPE_PITCH, ZEBRA_LEN = 3.5, 0.5, 1.0, 3.0
 FURNITURE_BUILDING_GAP = 1.5
@@ -606,15 +606,63 @@ def grid_size(width, height, step=10.0, lo=64, hi=192):
     return f(width), f(height)
 
 
-def building_entry(zs):
-    """Ground-floor level: BUILDING_CLEARANCE (0.30 m) above the HIGHEST terrain under the footprint, so no part of the body
-    is ever below the surface; the dark foundation block fills the gap down to the lowest point."""
-    return max(zs) + BUILDING_CLEARANCE
+def building_base(zs):
+    """QGIS-only fallback (no terrain in Blender): flat footprint level = lowest terrain under it, no skirt, no plinth."""
+    return min(zs)
 
 
-def foundation_depth(zs, entry):
-    """Foundation block height: from the entry level down to FOUNDATION_SKIRT below the LOWEST corner."""
-    return round(entry - (min(zs) - FOUNDATION_SKIRT), 2)
+def roof_level(zs, height):
+    """Eave/roof level of a building = highest terrain under the footprint + its real height (height stays exact)."""
+    return max(zs) + height
+
+
+def upsample_factor(cols, rows, cell, target=5.0, max_verts=120000):
+    """Integer grid refinement so DEM cells end up ~5 m wide (never more than max_verts vertices)."""
+    k = max(1, round(cell / target))
+    while k > 1 and ((cols - 1) * k + 1) * ((rows - 1) * k + 1) > max_verts:
+        k -= 1
+    return k
+
+
+def _cr(p0, p1, p2, p3, t):
+    """Catmull-Rom (bicubic basis) clamped to its 4 samples: smooth, passes through the data, never overshoots."""
+    v = 0.5 * (2 * p1 + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (-p0 + 3 * p1 - 3 * p2 + p3) * t ** 3)
+    return min(max(v, min(p0, p1, p2, p3)), max(p0, p1, p2, p3))
+
+
+def bicubic_upsample(z, cols, rows, k):
+    """Row-major grid -> (z2, cols2, rows2) refined k times with bicubic (Catmull-Rom) interpolation; original nodes kept."""
+    if k <= 1:
+        return list(z), cols, rows
+    C, R = (cols - 1) * k + 1, (rows - 1) * k + 1
+
+    def g0(i, j):  # in-range row j; linear extrapolation beyond the left/right edge (planes stay planes at the border)
+        r = j * cols
+        if i < 0:
+            return 2 * z[r] - z[r + 1]
+        if i >= cols:
+            return 2 * z[r + cols - 1] - z[r + cols - 2]
+        return z[r + i]
+
+    def g(i, j):
+        if j < 0:
+            return 2 * g0(i, 0) - g0(i, 1)
+        if j >= rows:
+            return 2 * g0(i, rows - 1) - g0(i, rows - 2)
+        return g0(i, j)
+    out = [0.0] * (C * R)
+    for J in range(R):
+        j, fy = divmod(J, k)
+        fy /= k
+        for I in range(C):
+            i, fx = divmod(I, k)
+            fx /= k
+            if fx == 0.0 and fy == 0.0:
+                out[J * C + I] = g(i, j)
+            else:
+                out[J * C + I] = _cr(*[_cr(g(i - 1, jj), g(i, jj), g(i + 1, jj), g(i + 2, jj), fx)
+                                       for jj in (j - 1, j, j + 1, j + 2)], fy)
+    return out, C, R
 
 
 def clamp_height(h, src):

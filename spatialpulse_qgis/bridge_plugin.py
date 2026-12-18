@@ -123,13 +123,31 @@ class _Dem:
         self.provider = raster.dataProvider()
         self.xf = QgsCoordinateTransform(utm, raster.crs(), QgsProject.instance())
         self.extent = raster.extent()
+        self.px, self.py = raster.rasterUnitsPerPixelX() or 0.0, raster.rasterUnitsPerPixelY() or 0.0
         self.nodata = self.provider.sourceNoDataValue(1) if self.provider.sourceHasNoDataValue(1) else None
 
     def z(self, x, y):
+        """Bilinear between the four nearest pixel centres (a 30 m DEM is a smooth surface, not a staircase)."""
         try:
             pt = self.xf.transform(QgsPointXY(x, y))
             if not self.extent.contains(pt):
                 return None
+        except Exception:
+            return None
+        if self.px > 0 and self.py > 0:
+            u = (pt.x() - self.extent.xMinimum()) / self.px - 0.5
+            v = (self.extent.yMaximum() - pt.y()) / self.py - 0.5
+            i0, j0 = math.floor(u), math.floor(v)
+            fx, fy = u - i0, v - j0
+            vals = [self._raw(QgsPointXY(self.extent.xMinimum() + (i0 + di + 0.5) * self.px,
+                                         self.extent.yMaximum() - (j0 + dj + 0.5) * self.py))
+                    for dj in (0, 1) for di in (0, 1)]
+            if all(q is not None for q in vals):
+                return (vals[0] * (1 - fx) + vals[1] * fx) * (1 - fy) + (vals[2] * (1 - fx) + vals[3] * fx) * fy
+        return self._raw(pt)
+
+    def _raw(self, pt):
+        try:
             v, ok = self.provider.sample(pt, 1)
         except Exception:
             return None
@@ -876,7 +894,7 @@ class SpatialPulsePlugin:
         return keep
 
     def _emit(self, out, fid, poly, base_off, height, dem, ax, ay, skirt=None, **extra):
-        """One polygon -> feature dict. skirt: None (0), 'auto', 'foundation' (min corner DEM, 1.5 m skirt) or metres.
+        """One polygon -> feature dict. skirt: None (0), 'auto', 'ground' (flat at the lowest corner DEM, no skirt) or metres.
         extra follow=True: Blender drapes it on the terrain (per-vertex DEM + base_off); base_z is then only the offset."""
         rings = [r for r in (_ring(rp, ax, ay) for rp in poly) if len(r) >= 3]
         if not rings:
@@ -884,21 +902,18 @@ class SpatialPulsePlugin:
         base_z, sk = 0.0, 0.0
         if dem:
             outer = poly[0]
-            if skirt == "foundation":  # every corner of the footprint is sampled
+            if skirt == "ground":  # every corner of the footprint is sampled
                 zs = [z for z in (dem.z(p.x(), p.y()) for p in outer) if z is not None]
             else:
                 step = max(1, len(outer) // 16)
                 zs = [z for z in (dem.z(p.x(), p.y()) for p in outer[::step]) if z is not None]
             if zs:
-                if skirt == "foundation":  # entry = high side; dark foundation block down to min corner - 1.5 m
-                    base_z = round(fetchers.building_entry(zs), 2)
-                    sk = fetchers.foundation_depth(zs, base_z)
+                if skirt == "ground":  # fallback only: Blender drapes the walls on its own terrain
+                    base_z = round(fetchers.building_base(zs), 2)
                 else:
                     base_z = round(sum(zs) / len(zs), 2)
                     if skirt == "auto":
                         sk = fetchers.skirt_for(zs, round(max(base_z - min(zs), 0.0) + 0.5, 2))  # coast: >= 1.5 m
-        elif skirt == "foundation":
-            sk = fetchers.FOUNDATION_SKIRT
         if isinstance(skirt, float):
             sk = skirt
         d = {"id": fid, "height": height, "base_z": round(base_z + base_off, 2), "skirt_depth": sk, "rings": rings}
@@ -1147,7 +1162,7 @@ class SpatialPulsePlugin:
                              "material": _str(f, fmap, "material"), "name": _str(f, fmap, "name"),
                              "is_part": self._is_part(f, fmap), "roof_on_top": on_top}
                     h = fetchers.clamp_height(h, hs)
-                    base_off, height, skirt = 0.03, h, "foundation"  # anti z-fighting offset (on true DEM level)
+                    base_off, height, skirt = 0.0, h, "ground"  # anti z-fighting offset (on true DEM level)
                 elif cat == "water":
                     extra, base_off, height, skirt = {}, 0.05, 0.05, None
                 else:

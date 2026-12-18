@@ -123,28 +123,27 @@ print("  outliers by material", collections.Counter(m for _, m in bad), "range",
 check(not bad, "all surfaces within 2 cm of their layer offset (%d outliers)" % len(bad))
 
 buried = 0
-for ob in [o for o in bpy.data.objects if o.get("sp_layer", "").startswith("SP_Bld")]:
-    me = ob.data
-    for b in blds:
-        pass
-    body = [me.vertices[i].co for p in me.polygons if p.material_index != 7 for i in p.vertices]
-    fnd = [me.vertices[i].co for p in me.polygons if p.material_index == 7 for i in p.vertices]
-    # group by building: footprint centres
-    for b in blds:
-        ring = [tuple(r) for r in b["rings"][0]]
-        xs, ys = [r[0] for r in ring], [r[1] for r in ring]
-        inside = lambda c: sp._pip(c.x, c.y, ring)
-        bb = [c for c in body if min(xs) - 0.01 <= c.x <= max(xs) + 0.01 and min(ys) - 0.01 <= c.y <= max(ys) + 0.01]
-        ff = [c for c in fnd if min(xs) - 0.01 <= c.x <= max(xs) + 0.01 and min(ys) - 0.01 <= c.y <= max(ys) + 0.01]
-        gs = [ground(x, y) for x in [min(xs) + k * 0.5 for k in range(int((max(xs) - min(xs)) / 0.5) + 1)]
-              for y in [min(ys) + k * 0.5 for k in range(int((max(ys) - min(ys)) / 0.5) + 1)] if sp._pip(x, y, ring)]
-        gs += [(mw @ v.co).z for v in ter.data.vertices if sp._pip(v.co.x, v.co.y, ring)]
-        gmax, gmin = max(g for g in gs if g is not None), min(g for g in gs if g is not None)
-        floor = min(c.z for c in bb)
-        ok = floor - gmax < 0.9 and floor >= gmax + 0.30 - 1e-3 and min(c.z for c in ff) <= gmin - 1.95
-        buried += 0 if ok else 1
-        print("  %s ground %.2f..%.2f body floor %.2f foundation bottom %.2f %s" % (b["id"], gmin, gmax, floor, min(c.z for c in ff), "ok" if ok else "BAD"))
-    break
-check(buried == 0, "0 buried buildings (BVH raycast over every terrain point inside each footprint)")
+bobs = [o for o in bpy.data.objects if o.get("sp_layer", "").startswith("SP_Bld")]
+check(len(bobs) == 1 and len(bobs[0].data.materials) == 7 and "D5_Foundation" not in [m.name for m in bobs[0].data.materials],
+      "buildings: single mass, no D5_Foundation plinth")
+V = [v.co.copy() for v in bobs[0].data.vertices]
+for b in blds:
+    ring = [tuple(r) for r in b["rings"][0]]
+    xs, ys = [r[0] for r in ring], [r[1] for r in ring]
+    pts = [c for c in V if min(xs) - 0.01 <= c.x <= max(xs) + 0.01 and min(ys) - 0.01 <= c.y <= max(ys) + 0.01]
+    samples = [(x, y) for x in [min(xs) + k * 0.5 for k in range(int((max(xs) - min(xs)) / 0.5) + 1)]
+               for y in [min(ys) + k * 0.5 for k in range(int((max(ys) - min(ys)) / 0.5) + 1)] if sp._pip(x, y, ring)]
+    for i in range(4):  # dense edge samples (terrain extremes sit on the outline)
+        a_, b_ = ring[i], ring[(i + 1) % 4]
+        samples += [(a_[0] + (b_[0] - a_[0]) * t / 200, a_[1] + (b_[1] - a_[1]) * t / 200) for t in range(201)]
+    gs = [g for g in (ground(x, y) for x, y in samples) if g is not None]
+    gs += [(mw @ v.co).z for v in ter.data.vertices if sp._pip(v.co.x, v.co.y, ring)]
+    gmax, gmin = max(gs), min(gs)
+    under = min(c.z - ground(c.x, c.y) for c in pts)  # BVH ray: lowest building vertex vs terrain surface
+    top, low = max(c.z for c in pts), min(c.z for c in pts)
+    ok = under >= -1e-3 and abs(low - gmin) < 0.06 and abs(top - (gmax + 9.0)) < 0.08
+    buried += 0 if ok else 1
+    print("  %s ground %.2f..%.2f lowest %.3f (underground %.4f) roof %.2f (= max + 9 = %.2f) %s" % (b["id"], gmin, gmax, low, under, top, gmax + 9, "ok" if ok else "BAD"))
+check(buried == 0, "0 buried buildings, 0 plinth, roof = max terrain + height (BVH raycast)")
 print("RESULT", "FAIL" if fails else "OK")
 sys.exit(1 if fails else 0)

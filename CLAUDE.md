@@ -26,7 +26,7 @@ Repo: QGIS -> Blender köprüsü (`spatialpulse_qgis/` PyQGIS eklentisi, `spatia
 ## 5. Geometri sözleşmesi (v3.5)
 - Z üst yüzeyleri (DEM üstü): asfalt 0.15 < çizgi/zebra 0.20 < park 0.25 < kaldırım/bisiklet/refüj 0.30 < bordür 0.35 (Blender `Z_OFF` aynası testle eşit tutulur) (`fetchers.Z_OFF`).
 - Deniz: ayrı düzlem YOK. DEM <= 0.10 m hücreler 0.0'a düzleşir ve aynı arazi mesh'inde `D5_Water` slotunu alır. DEM ızgarası ~10 m, >= 64x64. Cephe detayı varsayılan KAPALI.
-- Bina: gövde = max(arazi altı, analitik + BVH) + 0.30 m'den başlar; koyu `D5_Foundation` bloğu min(arazi) - 2.0 m'ye iner. QGIS base_z yalnız arazi yoksa yedek. Ayak izi DP ile 0.12 m sadeleştirilir.
+- Bina: TEK kütle (`D5_Wall_Plaster`), plint/temel bloğu/+0.30 yükseltme YOK. Çatı/saçak = max(arazi altı, analitik + BVH) + gerçek yükseklik; duvar tabanı poligonu arazi üçgenleriyle kesilip her köşe araziye oturtulur (altı açık, yeraltına sarkma 0.0 m). QGIS base_z yalnız arazi yoksa yedek (min kot, skirt yok). Ayak izi DP ile 0.12 m sadeleştirilir.
 - Düz çatı: 0.35 m parapet + 0.25 m teras girintisi (yalnız binalar). Zebra: kavşak ağzından 3.5 m geride, 0.5/0.5 şerit, dar/bozuk kesişimde üretme.
 - Lamba/ağaç: yalnız kaldırım/refüj/park, asfalt/zebra/bina(<1.5 m) dışı. Tüm katmanlar seçili bbox'a kırpılır (binalar centroid ile).
 - İndirme `QgsTask` ile arka planda; QGIS nesnelerine yalnızca ana iş parçacığında dokun.
@@ -35,3 +35,4 @@ Repo: QGIS -> Blender köprüsü (`spatialpulse_qgis/` PyQGIS eklentisi, `spatia
 - Viewport `clip_start = max(0.3, clip_end/20000)`: derinlik hassasiyeti far/near oranıdır (kamera hareketinde z-fighting'in asıl nedeni).
 - Yol genişlikleri `fetchers.road_width` (service 4, unclassified 5, living_street/pedestrian 3.5, path/steps/track 2); şerit/zebra yalnız `markings_allowed` (araç yolu >= 5.5 m). Zebra kavşak merkezinden >= 4.5 m, dar açılı (<45°) kavşakta yok.
 - Zemin dokusu OSM veya Esri World Imagery (atıf zorunlu: Esri, Maxar, Earthstar Geographics; kullanım koşulları kullanıcıya ait). Terrain kenarları AÇIK kabuk, yan duvar yok.
+- Arazi: DEM QGIS'te çift doğrusal örneklenir, Blender'da bikübik (Catmull-Rom, ~5 m hücre, düğümler korunur, taşma yok) + shade_smooth; `use_backface_culling` DEĞİŞTİRİLMEZ (False kalır), kenar duvarı yok.
