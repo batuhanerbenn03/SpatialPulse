@@ -1297,7 +1297,7 @@ class SP_PT_panel(bpy.types.Panel):
     def draw(self, context):
         sc, lo = context.scene, self.layout
         lo.prop(sc, "sp_lang", expand=True)
-        lo.label(text="v%d.%d.%d | DEM: %s" % (bl_info["version"] + ("OK" if _state["terrain"] else "-- (flat!)"),))
+        lo.label(text="v%d.%d.%d | DEM: %s" % (bl_info["version"] + ("OK" if _state["terrain"] else "-- (flat!)",)))
         box = lo.box()
         box.label(text=tr("live"), icon='LINKED')
         box.operator("spatialpulse.import_qgis", text=tr("import"), icon='IMPORT')

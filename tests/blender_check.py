@@ -170,5 +170,31 @@ jit = [(0, 0), (5, 0.04), (10, 0), (10, 4), (10.03, 6), (10, 8), (5, 8.05), (0, 
 sr = sp._simplify_ring(jit)
 check(len(sr) == 4, "maquette clean-up: %d jittery/collinear points -> %d corners" % (len(jit), len(sr)))
 check(len(sp._simplify_ring([(0, 0), (4, 0), (4, 3), (0, 3)])) == 4 and len(sp._simplify_ring([(0, 0), (1, 0.5), (2, 0)])) == 3, "real corners / tiny triangles untouched")
+# N-panel draw() must run to the end in both states (a raise here hides every widget below the language buttons)
+class _Rec:
+    def __init__(self, log):
+        self.log = log
+
+    def __getattr__(self, name):
+        def call(*a, **k):
+            self.log.append((name, k.get("text")))
+            return _Rec(self.log)
+        return call
+
+
+for terrain_on in (True, False):
+    sp._state["terrain"] = terrain_on
+    log = []
+    try:
+        sp.SP_PT_panel.draw(type("P", (), {"layout": None})(), type("C", (), {"scene": bpy.context.scene})()) if False else None
+        panel = type("P", (), {})()
+        panel.layout = _Rec(log)
+        sp.SP_PT_panel.draw(panel, type("C", (), {"scene": bpy.context.scene})())
+        ok = True
+    except Exception as exc:
+        ok, log = False, [("EXC", repr(exc))]
+    labels = [t for n_, t in log if n_ == "label" and t]
+    check(ok and any(str(t).startswith("v3.9.0 | DEM: " + ("OK" if terrain_on else "--")) for t in labels) and len(log) > 25,
+          "panel draw() complete, terrain=%s (%d widget calls)" % (terrain_on, len(log)))
 print("RESULT", "FAIL" if fails else "OK")
 sys.exit(1 if fails else 0)
