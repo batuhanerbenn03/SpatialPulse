@@ -195,6 +195,8 @@ class FetchDialog(QDialog):
              ("water", "Su / Water (OSM)"), ("dem", "Arazi / DEM (AWS Terrarium)"),
              ("basemap", "Harita zemini / Basemap texture"))
 
+    PROVIDERS = ("google", "openrouter", "groq", "ollama")
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setWindowTitle("SpatialPulse - Fetch Real World Data")
@@ -230,15 +232,19 @@ class FetchDialog(QDialog):
         tl = QVBoxLayout(self.twin_box)
         st = QgsSettings()
         self.twin_primary = QComboBox()
-        self.twin_primary.addItems(["Yerel Ollama (gizli, ücretsiz) / local", "OpenRouter :free", "Groq free", "Google AI Studio free"])
-        self.twin_primary.setCurrentIndex(int(st.value("SpatialPulse/twin/primary", 0) or 0))
+        self.twin_primary.addItems(["Google AI Studio - Gemini Flash (Önerilen: Yüksek Doğruluk & Sıfır RAM Yükü)",
+                                    "OpenRouter - 72B VLM :free (Önerilen: Yüksek Doğruluk & Sıfır RAM Yükü)",
+                                    "Groq Vision (ücretsiz)", "Yerel Ollama (yalnızca opsiyonel / çevrimdışı yedek, gizli)"])
+        cur = str(st.value("SpatialPulse/twin/provider", "google") or "google")
+        self.twin_primary.setCurrentIndex(self.PROVIDERS.index(cur) if cur in self.PROVIDERS else 0)
         tl.addWidget(self.twin_primary)
         self.twin_keys = {}
-        for name, label in (("openrouter", "OpenRouter"), ("groq", "Groq"), ("google", "Google AI Studio")):
+        for name, label in (("google", "Google AI Studio (Önerilen)"), ("openrouter", "OpenRouter (Önerilen)"), ("groq", "Groq")):
             le = QLineEdit(str(st.value("SpatialPulse/twin/key_" + name, "") or ""))
             le.setEchoMode(QLineEdit.EchoMode.Password)
-            le.setPlaceholderText("%s API key (ücretsiz / free, isteğe bağlı)" % label)
-            btn = QPushButton("Anahtar Al / Bağla")
+            le.setPlaceholderText("%s API key (ücretsiz / free)" % label)
+            btn = QPushButton("[Ücretsiz Anahtar Al]")
+            btn.setStyleSheet("font-weight: bold;" if name in ("google", "openrouter") else "")
             btn.clicked.connect(lambda *_, u=twin.CLOUD[name]["keys_url"]: QDesktopServices.openUrl(QUrl(u)))
             row = QVBoxLayout()
             row.addWidget(le)
@@ -279,9 +285,9 @@ class FetchDialog(QDialog):
         keys = {k: le.text().strip() for k, le in self.twin_keys.items()}
         for k, v in keys.items():
             st.setValue("SpatialPulse/twin/key_" + k, v)
-        st.setValue("SpatialPulse/twin/primary", self.twin_primary.currentIndex())
+        st.setValue("SpatialPulse/twin/provider", self.PROVIDERS[self.twin_primary.currentIndex()])
         st.setValue("SpatialPulse/twin/mapillary", self.twin_mapillary.text().strip())
-        primary = ("ollama", "openrouter", "groq", "google")[self.twin_primary.currentIndex()]
+        primary = self.PROVIDERS[self.twin_primary.currentIndex()]
         return {"chain": twin.build_chain(primary, keys), "mapillary": self.twin_mapillary.text().strip()}
 
     def ml_enabled(self):
@@ -537,7 +543,7 @@ class SpatialPulsePlugin:
             from . import street_pip
             st = QgsSettings()
             keys = {k: str(st.value("SpatialPulse/twin/key_" + k, "") or "") for k in twin.CLOUD}
-            primary = ("ollama", "openrouter", "groq", "google")[int(st.value("SpatialPulse/twin/primary", 0) or 0)]
+            primary = str(st.value("SpatialPulse/twin/provider", "google") or "google")
             tok = str(st.value("SpatialPulse/twin/mapillary", "") or "")
             fns = [twin.kartaview_nearby] + ([lambda la, lo: twin.mapillary_nearby(la, lo, tok)] if tok else [])
             ctl = street_pip.PipController(lambda: twin.build_chain(primary, keys), fns,

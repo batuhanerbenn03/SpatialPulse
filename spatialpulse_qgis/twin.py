@@ -268,15 +268,19 @@ def ollama_model(base=OLLAMA_BASE):
     return m
 
 
-def build_chain(primary="ollama", keys=None, ollama_base=OLLAMA_BASE):
-    """Provider order. Local only when primary is ollama (privacy). A cloud primary (keyed) -> other keyed clouds ->
-    local Ollama last (also when no key is set)."""
+CLOUD_ORDER = ("google", "openrouter", "groq")  # default priority: accuracy first, zero local RAM/VRAM
+
+
+def build_chain(primary="google", keys=None, ollama_base=OLLAMA_BASE):
+    """Provider order: Google AI Studio (Gemini Flash) -> OpenRouter 72B :free -> Groq Vision -> local Ollama (optional /
+    offline fallback). Only providers with a key are used; a chosen cloud primary goes first. primary="ollama" = local only
+    (privacy mode). Ollama is always the last entry otherwise."""
     keys = keys or {}
     chain = []
     if primary != "ollama":
-        order = [primary] + [k for k in CLOUD if k != primary]
+        order = ([primary] if primary in CLOUD else []) + [k for k in CLOUD_ORDER if k != primary]
         for name in order:
-            if name in CLOUD and keys.get(name):
+            if keys.get(name):
                 for model in CLOUD[name]["models"]:
                     chain.append({"kind": "openai", "name": name, "base": CLOUD[name]["base"], "model": model,
                                   "key": keys[name]})

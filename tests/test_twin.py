@@ -131,10 +131,17 @@ class ParseTests(unittest.TestCase):
 
     def test_chain_order(self):
         c = twin.build_chain("ollama", {"groq": "k"})
-        self.assertEqual([p["name"] for p in c], ["ollama"])                # local choice stays local
-        c = twin.build_chain("openrouter", {"groq": "g", "openrouter": "o"})
-        self.assertEqual([p["name"] for p in c], ["openrouter", "openrouter", "groq", "ollama"])
-        self.assertEqual([p["name"] for p in twin.build_chain("groq", {})], ["ollama"])  # no key -> local
+        self.assertEqual([p["name"] for p in c], ["ollama"])                # explicit local choice stays local
+        keys = {"groq": "g", "openrouter": "o", "google": "x"}
+        names = lambda ch: [p["name"] for p in ch]
+        self.assertEqual(names(twin.build_chain("google", keys)),           # locked default: Google -> OpenRouter -> Groq -> Ollama
+                         ["google", "openrouter", "openrouter", "groq", "ollama"])
+        self.assertEqual(twin.build_chain("google", keys)[0]["model"], "gemini-2.0-flash")
+        self.assertEqual(twin.build_chain("openrouter", keys)[0]["model"], "qwen/qwen2.5-vl-72b-instruct:free")
+        self.assertEqual(names(twin.build_chain("groq", keys))[0], "groq")  # chosen cloud primary goes first
+        self.assertEqual(names(twin.build_chain("google", {"openrouter": "o"})), ["openrouter", "openrouter", "ollama"])
+        self.assertEqual(names(twin.build_chain("google", {})), ["ollama"])  # no key at all -> offline fallback
+        self.assertEqual(twin.build_chain()[-1]["name"], "ollama")
         self.assertEqual(twin.pick_ollama_model(["a", "LLaVA:13b", "qwen2.5vl:7b"]), "qwen2.5vl:7b")
 
 
@@ -300,6 +307,7 @@ class GlueImportTests(unittest.TestCase):
                 self.assertIn("shape_src", bp.FIELD_NAMES["roads"])
                 self.assertTrue(hasattr(sp, "PipController") and hasattr(sp, "PipWindow"))
                 self.assertIn("VLM_VERIFIED", fetchers.HEIGHT_SRC)
+                self.assertEqual(bp.FetchDialog.PROVIDERS, ("google", "openrouter", "groq", "ollama"))
             finally:
                 for n in [m for m in sys.modules if m.startswith("spatialpulse_qgis")]:
                     del sys.modules[n]
