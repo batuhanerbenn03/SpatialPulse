@@ -3,6 +3,7 @@ import io
 import math
 import pathlib
 import ssl
+import struct
 import sys
 import unittest
 import urllib.error
@@ -270,48 +271,182 @@ class V42MetricAndSatelliteTests(unittest.TestCase):
         self.assertEqual(fetchers.road_width("residential", 1.0), 6.0)
         self.assertEqual(fetchers.road_width("path"), 2.0)  # walkway classes keep 2.0
 
+
+# ---- v4.3: Overture PMTiles / MVT with an in-memory archive (no network) -------------------------------------------
+def _pbv(n):
+    out = bytearray()
+    while True:
+        b = n & 127
+        n >>= 7
+        out.append(b | (128 if n else 0))
+        if not n:
+            return bytes(out)
+
+
+def _pbf(f, w, payload):
+    return _pbv((f << 3) | w) + (_pbv(len(payload)) + payload if w == 2 else payload)
+
+
+def _zzv(n):
+    return (n << 1) ^ (n >> 63)
+
+
+def _mvt_geometry(parts, closed):
+    out, cx, cy = bytearray(), 0, 0
+    for part in parts:
+        out += _pbv((1 << 3) | 1) + _pbv(_zzv(part[0][0] - cx)) + _pbv(_zzv(part[0][1] - cy))
+        cx, cy = part[0]
+        out += _pbv(((len(part) - 1) << 3) | 2)
+        for x, y in part[1:]:
+            out += _pbv(_zzv(x - cx)) + _pbv(_zzv(y - cy))
+            cx, cy = x, y
+        if closed:
+            out += _pbv((1 << 3) | 7)
+    return bytes(out)
+
+
+def _mvt_tile(layer, feats, extent=4096):
+    """feats: [(type, {props}, geometry-bytes)] -> gzip-less MVT bytes."""
+    keys, vals, body = [], [], b""
+    for gt, props, geo in feats:
+        tags = b""
+        for k, v in props.items():
+            if k not in keys:
+                keys.append(k)
+            vv = _pbf(1, 2, v.encode()) if isinstance(v, str) else _pbf(6, 0, _pbv(_zzv(int(v))))
+            vals.append(vv)
+            tags += _pbv(keys.index(k)) + _pbv(len(vals) - 1)
+        body += _pbf(2, 2, _pbf(2, 2, tags) + _pbf(3, 0, _pbv(gt)) + _pbf(4, 2, geo))
+    layer_b = _pbf(1, 2, layer.encode()) + body + b"".join(_pbf(3, 2, k.encode()) for k in keys) + \
+        b"".join(_pbf(4, 2, v) for v in vals) + _pbf(5, 0, _pbv(extent))
+    return _pbf(3, 2, layer_b)
+
+
+def _pm_archive(tiles):
+    """tiles: {(z, x, y): bytes} -> one in-memory PMTiles v3 archive with a root directory (gzip, gzip tiles)."""
+    import gzip as gz
+    order = sorted((fetchers.tile_id(*k), gz.compress(v)) for k, v in tiles.items())
+    data, ents, off = b"", [], 0
+    for tid, blob in order:
+        ents.append((tid, len(blob), off))
+        data += blob
+        off += len(blob)
+    d = _pbv(len(ents))
+    prev = 0
+    for tid, _l, _o in ents:
+        d += _pbv(tid - prev)
+        prev = tid
+    d += b"".join(_pbv(1) for _ in ents) + b"".join(_pbv(l) for _t, l, _o in ents)
+    d += b"".join(_pbv(0 if k > 0 and ents[k][2] == ents[k - 1][2] + ents[k - 1][1] else o + 1) for k, (_t, _l, o) in enumerate(ents))
+    root = gz.compress(d)
+    hdr = bytearray(127)
+    hdr[:7], hdr[7] = b"PMTiles", 3
+    hdr[8:72] = struct.pack("<8Q", 127, len(root), 127 + len(root), 0, 127 + len(root), 0, 127 + len(root), len(data))
+    hdr[97], hdr[98], hdr[99], hdr[100], hdr[101] = 2, 2, 1, 0, 14
+    return bytes(hdr) + root + data
+
+
+class V43OvertureTests(unittest.TestCase):
+    Z, TX, TY = 14, 9426, 6294  # the Izmir / Alsancak tile
+
+    def test_tile_ids_follow_the_pmtiles_hilbert_order(self):
+        self.assertEqual(fetchers.tile_id(0, 0, 0), 0)
+        self.assertEqual([fetchers.tile_id(1, x, y) for x, y in ((0, 0), (0, 1), (1, 1), (1, 0))], [1, 2, 3, 4])
+        self.assertEqual(fetchers.tile_id(14, 9426, 6294), 314969613)  # verified against the live Overture archive
+
+    def test_mvt_round_trip_polygon_with_hole_line_and_properties(self):
+        outer = [(100, 100), (900, 100), (900, 700), (100, 700)]  # positive surveyor area = exterior
+        hole = [(300, 300), (300, 500), (500, 500), (500, 300)]
+        raw = _mvt_tile("building", [(3, {"id": "b1", "height": 12}, _mvt_geometry([outer, hole], True))]) + \
+            _mvt_tile("segment", [(2, {"class": "service"}, _mvt_geometry([[(0, 0), (500, 0), (500, 500)]], False))])
+        t = fetchers.decode_mvt(raw)
+        f = t["building"]["features"][0]
+        self.assertEqual((f["type"], f["props"]["id"], f["props"]["height"]), (3, "b1", 12))
+        self.assertEqual(len(f["geom"]), 1)
+        self.assertEqual((len(f["geom"][0]), f["geom"][0][0], f["geom"][0][1]), (2, outer, hole))  # one polygon, one hole
+        self.assertEqual(t["segment"]["features"][0]["geom"], [[(0, 0), (500, 0), (500, 500)]])
+
+    def test_pmtiles_reader_reads_the_right_tile_and_misses_cleanly(self):
+        a, b = b"tile-A", b"tile-B"
+        arch = _pm_archive({(self.Z, self.TX, self.TY): a, (self.Z, self.TX + 1, self.TY): b})
+        calls = []
+
+        def fr(o, ln):
+            calls.append((o, ln))
+            return arch[o:o + ln]
+        rd = fetchers.PMTilesReader(fr)
+        self.assertEqual(rd.tile(self.Z, self.TX, self.TY), a)
+        self.assertEqual(rd.tile(self.Z, self.TX + 1, self.TY), b)
+        self.assertIsNone(rd.tile(self.Z, self.TX + 5, self.TY))
+        with self.assertRaises(fetchers.FetchError):
+            fetchers.PMTilesReader(lambda o, ln: b"nope" * 40)
+
     @staticmethod
-    def _image():
-        W = H = 300
-        img = bytearray([90, 130, 60] * (W * H))  # vegetation
+    def _ml_source(provider="microsoft", dataset=None):
+        import json as js
+        return js.dumps([{"resource": "ml_buildings" if provider != "osm" else "planet", "provider": provider,
+                          "dataset": dataset or ("Microsoft ML Buildings" if provider != "osm" else "OpenStreetMap")}])
 
-        def put(x, y, c):
-            img[3 * (y * W + x):3 * (y * W + x) + 3] = bytes(c)
-        a = math.radians(25)
-        for u in range(-9, 10):  # terracotta roof 19 x 13 px, rotated 25 deg
-            for v in range(-6, 7):
-                put(int(100 + u * math.cos(a) - v * math.sin(a)), int(100 + u * math.sin(a) + v * math.cos(a)), (170, 95, 70))
-        for x in range(150, 290):  # tan earth track 140 x 3 px
-            for y in range(200, 203):
-                put(x, y, (175, 155, 140))
-        for x in range(200, 215):  # a roof that OSM already has
-            for y in range(40, 50):
-                put(x, y, (170, 95, 70))
-        for x in range(30, 34):  # tiny 4 x 4 patch: far too small for a building
-            for y in range(250, 254):
-                put(x, y, (170, 95, 70))
-        return bytes(img), W, H
+    def test_overture_buildings_keep_only_real_non_osm_footprints(self):
+        sq = [(1000, 1000), (1400, 1000), (1400, 1300), (1000, 1300)]
+        clipped = [(0, 100), (300, 100), (300, 400), (0, 400)]  # touches the tile edge
+        mk = lambda props, ring: {"type": 3, "props": props, "geom": [[ring]]}
+        ml = mk({"id": "ml1", "sources": self._ml_source(), "height": 7.5}, sq)
+        osm = mk({"id": "o1", "sources": self._ml_source("osm")}, sq)
+        under = mk({"id": "u1", "sources": self._ml_source(), "is_underground": 1}, sq)
+        cut = mk({"id": "c1", "sources": self._ml_source()}, clipped)
+        nosrc = mk({"id": "n1"}, sq)
+        got = [fetchers.overture_building(f, self.Z, self.TX, self.TY, 4096) for f in (ml, osm, under, cut, nosrc)]
+        self.assertEqual([len(g) for g in got], [1, 0, 0, 0, 0])
+        it = got[0][0]
+        self.assertEqual((it["props"]["shape_src"], it["props"]["height_src"], it["props"]["height"]), ("ML_FOOTPRINT", "ML_HEIGHT", 7.5))
+        lon, lat = it["coords"][0][0]
+        self.assertTrue(27.11 < lon < 27.14 and 38.42 < lat < 38.45)  # real Alsancak coordinates, not tile units
 
-    def test_satellite_detection_finds_new_roof_and_track_but_not_osm_or_noise(self):
-        rgb, W, H = self._image()
-        mask = fetchers.rasterize_mask(W, H, polys=[[[(195, 35), (220, 35), (220, 55), (195, 55)]]], grow=2)
-        self.assertEqual(mask[45 * W + 205], 1)
-        self.assertEqual(mask[100 * W + 100], 0)
-        r = fetchers.detect_satellite(rgb, W, H, W * 3, mask, 1.0)
-        self.assertEqual(len(r["buildings"]), 1)  # the OSM-masked roof and the 4 px speck are ignored
-        b = r["buildings"][0]
-        self.assertTrue(200 < b["area_m2"] < 260 and 4.0 <= b["height"] <= 6.0)
-        cx = sum(c[0] for c in b["corners"]) / 4
-        cy = sum(c[1] for c in b["corners"]) / 4
-        self.assertTrue(abs(cx - 100) < 3 and abs(cy - 100) < 3)
-        self.assertEqual(len(r["tracks"]), 1)
-        self.assertTrue(130 < r["tracks"][0]["length_m"] < 150)
-        r2 = fetchers.detect_satellite(rgb, W, H, W * 3, bytearray(W * H), 1.0)  # without the mask the OSM roof is found too
-        self.assertEqual(len(r2["buildings"]), 2)
+    def test_overture_roads_map_classes_and_skip_sidewalks_and_unknown(self):
+        line = [[(0, 0), (800, 0), (800, 800)]]
+        mk = lambda props: {"type": 2, "props": props, "geom": line}
+        r = fetchers.overture_roads(mk({"subtype": "road", "class": "service"}), self.Z, self.TX, self.TY, 4096)
+        self.assertEqual((len(r), r[0]["props"]["highway"], r[0]["props"]["shape_src"]), (1, "service", "OVERTURE_ROAD"))
+        for bad in ({"subtype": "rail", "class": "standard_gauge"}, {"subtype": "road", "class": "unknown"},
+                    {"subtype": "road", "class": "footway", "subclass": "sidewalk"}, {"subtype": "road", "class": "footway", "subclass": "crosswalk"}):
+            self.assertEqual(fetchers.overture_roads(mk(bad), self.Z, self.TX, self.TY, 4096), [])
 
-    def test_satellite_source_is_a_known_height_source(self):
-        self.assertIn("SAT_DETECTED", fetchers.HEIGHT_SRC)
-        self.assertEqual(fetchers.clamp_height(5.0, "SAT_DETECTED"), 5.0)
+    def test_ml_buildings_never_overwrite_official_or_osm_footprints(self):
+        sq = lambda x, y, s=0.0004: [(x, y), (x + s, y), (x + s, y + s), (x, y + s)]
+        official = [sq(27.1000, 38.4000)]
+        ml = [{"gtype": "Polygon", "coords": [sq(27.1001, 38.4001, 0.0002)], "props": {}},   # inside the official footprint
+              {"gtype": "Polygon", "coords": [sq(27.1003, 38.4003)], "props": {}},          # crosses its corner
+              {"gtype": "Polygon", "coords": [sq(27.1004, 38.4000)], "props": {}},          # shares only the border
+              {"gtype": "Polygon", "coords": [sq(27.1100, 38.4100)], "props": {}}]          # far away: genuinely missing
+        kept = fetchers.drop_intersecting(ml, official)
+        self.assertEqual([k["coords"][0][0] for k in kept], [(27.1004, 38.4000), (27.1100, 38.4100)])
+        self.assertEqual(fetchers.drop_intersecting(ml, []), ml)
+
+    def test_only_the_part_of_a_road_missing_from_osm_survives(self):
+        k = 111320.0 * math.cos(math.radians(38.4))
+        seg = [(27.1 + i * 10 / k, 38.4) for i in range(0, 11)]  # 100 m east-west segment
+        osm_west = [[(27.1 - 5 / k, 38.4 + 2 / 110574.0), (27.1 + 40 / k, 38.4 + 2 / 110574.0)]]  # 2 m north of its first 40 m
+        runs = fetchers.new_road_runs(seg, osm_west)
+        self.assertEqual(len(runs), 1)
+        length = (runs[0][-1][0] - runs[0][0][0]) * k
+        self.assertTrue(55 < length < 62, length)  # ~100 - 40 - 4 m buffer reach
+        self.assertTrue(all(abs(p[1] - 38.4) < 1e-9 for p in runs[0]))  # points stay on the real segment
+        self.assertEqual(fetchers.new_road_runs(seg, [[(27.1 - 5 / k, 38.4), (27.1 + 110 / k, 38.4)]]), [])  # duplicate: nothing new
+        self.assertEqual(len(fetchers.new_road_runs(seg, [[(27.1, 38.401), (27.1 + 100 / k, 38.401)]])), 1)  # 110 m away: all new
+
+    def test_overture_failure_falls_back_cleanly(self):
+        import unittest.mock as mk
+        with mk.patch.object(fetchers, "_http_fetch", side_effect=fetchers.FetchError("offline")):
+            self.assertEqual(fetchers.overture_latest_release(), list(fetchers.OVERTURE_FALLBACK))
+            with self.assertRaises(fetchers.FetchError):
+                fetchers.fetch_overture((27.132, 38.429, 27.140, 38.435))
+            with self.assertRaises(fetchers.FetchError):
+                fetchers.fetch_overture((26.0, 38.0, 28.0, 39.0))  # far too many tiles
+        for gone in ("detect_satellite", "sat_pixel_class", "rasterize_mask"):
+            self.assertFalse(hasattr(fetchers, gone), gone)
+        self.assertNotIn("SAT_DETECTED", fetchers.HEIGHT_SRC)
+        self.assertIn("ML_HEIGHT", fetchers.HEIGHT_SRC)
 
 
 if __name__ == "__main__":

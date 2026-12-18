@@ -2,6 +2,7 @@
 """SpatialPulse network + raster helpers (GPL-2.0). Standard library only, NO qgis imports (unit-testable)."""
 import array
 import concurrent.futures
+import gzip
 import http.client
 import json
 import math
@@ -47,7 +48,7 @@ def _is_cert_error(exc):
                                                                       ssl.SSLCertVerificationError)
 
 
-def _http_fetch(url, data=None, timeout=OVERPASS_TIMEOUT, mirrors=None, log=None, validate=None, progress=None):
+def _http_fetch(url, data=None, timeout=OVERPASS_TIMEOUT, mirrors=None, log=None, validate=None, progress=None, headers=None):
     """The single entry point for every cloud call. Tries `mirrors` (or [url]) in order and returns the body bytes.
     Generic User-Agent only. Verified TLS first; ONLY after an ssl.SSLCertVerificationError one retry with an
     unverified context (read-only public data, never credentials) plus a visible warning. HTTP 429/502/503/504 and
@@ -57,7 +58,7 @@ def _http_fetch(url, data=None, timeout=OVERPASS_TIMEOUT, mirrors=None, log=None
         if progress:
             progress()
         try:
-            req = urllib.request.Request(u, data=data, headers={"User-Agent": UA, "Accept": "*/*"})
+            req = urllib.request.Request(u, data=data, headers=dict({"User-Agent": UA, "Accept": "*/*"}, **(headers or {})))
         except ValueError as exc:
             errs.append("%s: %s" % (u, exc))
             continue
@@ -427,7 +428,7 @@ def write_geotiff(path, width, height, rows, merc_bounds):
 
 
 # ------------------------------------------------- height-source pure helpers
-HEIGHT_SRC = ("USER_VERIFIED", "OSM_REAL", "SAT_GHSL_DSM", "SAT_DETECTED", "URBAN_EST", "DEFAULT_6M", "MANUAL")
+HEIGHT_SRC = ("USER_VERIFIED", "OSM_REAL", "SAT_GHSL_DSM", "ML_HEIGHT", "URBAN_EST", "DEFAULT_6M", "MANUAL")
 HEIGHT_EDIT_FIELDS = ("height", "yukseklik", "h")
 FLOOR_EDIT_FIELDS = ("building_levels", "kat", "kat_adedi", "floors", "levels")
 ROAD_BONUS = {"motorway": 6.0, "trunk": 6.0, "primary": 6.0, "secondary": 4.0, "tertiary": 2.0, "unclassified": 0.0,
@@ -702,9 +703,8 @@ def furniture_ok(in_walkable, in_asphalt, dist_building):
     return (in_walkable is not False) and not in_asphalt and dist_building >= FURNITURE_BUILDING_GAP
 
 
-# ------------------------------------------------------------- v4.2 metric UTM / satellite completion (pure, tested)
+# ------------------------------------------------------------- v4.2 metric UTM helpers (pure, tested)
 MIN_ROAD_WIDTH = 2.5  # carriageways are never narrower than this (walkway classes keep their own 2.0 m)
-SAT_MAX_BUILDINGS, SAT_MAX_TRACKS = 150, 40
 
 
 def utm_epsg(lat, lon):
@@ -723,143 +723,413 @@ def merc_to_lonlat(mx, my):
     return math.degrees(mx / r), math.degrees(2.0 * math.atan(math.exp(my / r)) - math.pi / 2.0)
 
 
-def sat_pixel_class(r, g, b):
-    """'roof' (terracotta / bright concrete), 'soil' (tan earth track) or None (vegetation, shadow, asphalt, water)."""
-    mx, mn = max(r, g, b), min(r, g, b)
-    if mx < 70:
-        return None
-    sat = (mx - mn) / mx
-    if g >= r and g >= b and g - mn > 12:
-        return None
-    if r >= g >= b and r - b >= 38 and r >= 110 and sat >= 0.25:
-        return "roof"
-    if mx >= 175 and sat <= 0.18:
-        return "roof"
-    if r >= g >= b and 18 <= r - b < 38 and 130 <= mx <= 215 and 0.12 <= sat <= 0.30:
-        return "soil"
-    return None
-
-
-def rasterize_mask(w, h, polys=(), lines=(), grow=0):
-    """bytearray w*h: 1 inside pixel polygons (even-odd, holes allowed) or within half-width of pixel polylines.
-    polys: [[ring, ring..]] with rings of (x, y) pixels; lines: [(pts, half_width_px)]; grow: dilation in pixels."""
-    m = bytearray(w * h)
-    for rings in polys:
-        edges = [(ring[i], ring[(i + 1) % len(ring)]) for ring in rings for i in range(len(ring))]
-        ys = [p[1] for ring in rings for p in ring]
-        for y in range(max(0, int(min(ys))), min(h, int(max(ys)) + 1)):
-            yc, xs = y + 0.5, []
-            for (x0, y0), (x1, y1) in edges:
-                if (y0 > yc) != (y1 > yc):
-                    xs.append(x0 + (yc - y0) * (x1 - x0) / (y1 - y0))
-            xs.sort()
-            for a, b in zip(xs[0::2], xs[1::2]):
-                for x in range(max(0, int(math.ceil(a - 0.5))), min(w, int(math.floor(b - 0.5)) + 1)):
-                    m[y * w + x] = 1
-    for pts, hw in lines:
-        rr = max(1, int(math.ceil(hw)))
-        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
-            n = max(1, int(math.hypot(x1 - x0, y1 - y0) / 0.5))
-            for k in range(n + 1):
-                cx, cy = x0 + (x1 - x0) * k / n, y0 + (y1 - y0) * k / n
-                for dy in range(-rr, rr + 1):
-                    for dx in range(-rr, rr + 1):
-                        x, y = int(cx) + dx, int(cy) + dy
-                        if 0 <= x < w and 0 <= y < h and dx * dx + dy * dy <= hw * hw + 1:
-                            m[y * w + x] = 1
-    if grow > 0:  # separable dilation: rows, then columns
-        t = bytearray(w * h)
-        for y in range(h):
-            for x in range(w):
-                if m[y * w + x]:
-                    for xx in range(max(0, x - grow), min(w, x + grow + 1)):
-                        t[y * w + xx] = 1
-        m = bytearray(w * h)
-        for x in range(w):
-            for y in range(h):
-                if t[y * w + x]:
-                    for yy in range(max(0, y - grow), min(h, y + grow + 1)):
-                        m[yy * w + x] = 1
-    return m
-
-
-def _components(cls, w, h, wanted):
-    seen, out = bytearray(w * h), []
-    for s in range(w * h):
-        if seen[s] or cls[s] != wanted:
-            continue
-        stack, pts = [s], []
-        seen[s] = 1
-        while stack:
-            p = stack.pop()
-            pts.append((p % w, p // w))
-            x, y = p % w, p // w
-            for q in ((p - 1) if x > 0 else -1, (p + 1) if x < w - 1 else -1, p - w if y > 0 else -1, p + w if y < h - 1 else -1):
-                if q >= 0 and not seen[q] and cls[q] == wanted:
-                    seen[q] = 1
-                    stack.append(q)
-        out.append(pts)
-    return out
-
-
-def _min_rect(pts):
-    """Minimum-area rotated rectangle by angle scan -> (corners[(x,y)x4], long, short, centre, long-axis unit vector)."""
-    best = None
-    for deg in range(0, 90, 3):
-        a = math.radians(deg)
-        ca, sa = math.cos(a), math.sin(a)
-        us = [x * ca + y * sa for x, y in pts]
-        vs = [-x * sa + y * ca for x, y in pts]
-        u0, u1, v0, v1 = min(us), max(us) + 1, min(vs), max(vs) + 1
-        area = (u1 - u0) * (v1 - v0)
-        if best is None or area < best[0]:
-            best = (area, ca, sa, u0, u1, v0, v1)
-    _, ca, sa, u0, u1, v0, v1 = best
-    corners = [(u * ca - v * sa, u * sa + v * ca) for u, v in ((u0, v0), (u1, v0), (u1, v1), (u0, v1))]
-    lu, lv = u1 - u0, v1 - v0
-    cu, cv = (u0 + u1) / 2, (v0 + v1) / 2
-    centre = (cu * ca - cv * sa, cu * sa + cv * ca)
-    axis = (ca, sa) if lu >= lv else (-sa, ca)
-    return corners, max(lu, lv), min(lu, lv), centre, axis
-
-
-def detect_satellite(rgb, w, h, stride, mask, m_per_px):
-    """Pixel analysis of an RGB image (bytes, `stride` bytes per row) outside `mask` (known OSM features).
-    -> {"buildings": [{"corners": [(x,y)x4], "area_m2", "height"}], "tracks": [{"pts": [(x,y),(x,y)], "length_m"}]}
-    Conservative: only compact roof rectangles (25-600 m2, >= 3 m sides, fill >= 0.72) and long thin earth strips."""
-    cls = bytearray(w * h)
-    codes = {"roof": 1, "soil": 2}
-    for y in range(h):
-        base = y * stride
-        for x in range(w):
-            if mask[y * w + x]:
-                continue
-            c = sat_pixel_class(rgb[base + 3 * x], rgb[base + 3 * x + 1], rgb[base + 3 * x + 2])
-            if c:
-                cls[y * w + x] = codes[c]
-    px_m2 = m_per_px * m_per_px
-    out = {"buildings": [], "tracks": []}
-    for pts in _components(cls, w, h, 1):
-        area = len(pts) * px_m2
-        if not 25.0 <= area <= 600.0 or len(out["buildings"]) >= SAT_MAX_BUILDINGS:
-            continue
-        corners, lg, sh, _c, _a = _min_rect(pts)
-        lg, sh = lg * m_per_px, sh * m_per_px
-        if sh >= 3.0 and lg / sh <= 4.5 and len(pts) * px_m2 / (lg * sh) >= 0.72:
-            out["buildings"].append({"corners": corners, "area_m2": round(area, 1),
-                                     "height": round(4.0 + 2.0 * min(1.0, area / 200.0), 1)})  # low estimate 4..6 m
-    for pts in _components(cls, w, h, 2):
-        if len(pts) * px_m2 < 15.0 or len(out["tracks"]) >= SAT_MAX_TRACKS:
-            continue
-        _k, lg, sh, c, ax = _min_rect(pts)
-        lg, sh = lg * m_per_px, sh * m_per_px
-        if lg >= 12.0 and sh <= 6.0 and lg / max(sh, 0.5) >= 4.0:
-            half = lg / m_per_px / 2.0
-            out["tracks"].append({"pts": [(c[0] - ax[0] * half, c[1] - ax[1] * half), (c[0] + ax[0] * half, c[1] + ax[1] * half)],
-                                  "length_m": round(lg, 1)})
-    return out
-
-
 def lonlat_to_merc(lon, lat):
     r = 6378137.0
     return r * math.radians(lon), r * math.log(math.tan(math.pi / 4.0 + math.radians(lat) / 2.0))
+
+
+# ----------------------------------------------------- v4.3 Overture Maps (PMTiles + MVT) - real open data, zero invention
+OVERTURE_TILES = "https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/{release}/{theme}.pmtiles"
+OVERTURE_STAC = "https://stac.overturemaps.org/catalog.json"
+OVERTURE_FALLBACK = ("2026-12-16.0", "2026-11-18.0", "2026-10-21.0")
+OVERTURE_ZOOM = 14  # tiles carry full detail at z14 (buildings from z6, building_part from z8)
+OVERTURE_ROADS = ("motorway", "trunk", "primary", "secondary", "tertiary", "residential", "living_street", "unclassified",
+                  "service", "pedestrian", "footway", "steps", "path", "track", "cycleway")
+
+
+def _pb_varint(b, i):
+    v = s = 0
+    while True:
+        c = b[i]
+        i += 1
+        v |= (c & 127) << s
+        s += 7
+        if c < 128:
+            return v, i
+
+
+def _pb_fields(b):
+    i = 0
+    while i < len(b):
+        k, i = _pb_varint(b, i)
+        f, w = k >> 3, k & 7
+        if w == 0:
+            v, i = _pb_varint(b, i)
+        elif w == 2:
+            n, i = _pb_varint(b, i)
+            v = b[i:i + n]
+            i += n
+        elif w == 1:
+            v, i = b[i:i + 8], i + 8
+        elif w == 5:
+            v, i = b[i:i + 4], i + 4
+        else:
+            raise FetchError("unsupported protobuf wire type %d" % w)
+        yield f, w, v
+
+
+def _zz(n):
+    return (n >> 1) ^ -(n & 1)
+
+
+def tile_id(z, x, y):
+    """PMTiles Hilbert tile id (z0 = 0, z1 = 1..4 in the order (0,0) (0,1) (1,1) (1,0))."""
+    acc = ((1 << (2 * z)) - 1) // 3
+    n, d, s = 1 << z, 0, (1 << z) // 2
+    while s > 0:
+        rx, ry = 1 if x & s else 0, 1 if y & s else 0
+        d += s * s * ((3 * rx) ^ ry)
+        if ry == 0:
+            if rx == 1:
+                x, y = n - 1 - x, n - 1 - y
+            x, y = y, x
+        s //= 2
+    return acc + d
+
+
+def _pm_dir(raw):
+    n, i = _pb_varint(raw, 0)
+    ids, prev = [], 0
+    for _ in range(n):
+        d, i = _pb_varint(raw, i)
+        prev += d
+        ids.append(prev)
+    runs, lens, offs = [], [], []
+    for _ in range(n):
+        v, i = _pb_varint(raw, i)
+        runs.append(v)
+    for _ in range(n):
+        v, i = _pb_varint(raw, i)
+        lens.append(v)
+    po = pl = 0
+    for k in range(n):
+        v, i = _pb_varint(raw, i)
+        o = po + pl if (v == 0 and k > 0) else v - 1
+        offs.append(o)
+        po, pl = o, lens[k]
+    return list(zip(ids, runs, lens, offs))
+
+
+class PMTilesReader:
+    """Minimal PMTiles v3 reader. fetch_range(offset, length) -> bytes is injected (HTTP Range in production)."""
+
+    def __init__(self, fetch_range):
+        self.fr = fetch_range
+        h = fetch_range(0, 127)
+        if len(h) < 127 or h[:7] != b"PMTiles" or h[7] != 3:
+            raise FetchError("not a PMTiles v3 archive")
+        (self.root_off, self.root_len, _mo, _ml, self.leaf_off, _ll, self.data_off, _dl) = struct.unpack("<8Q", h[8:72])
+        self.internal, self.tile_comp, self.tile_type, self.minz, self.maxz = h[97], h[98], h[99], h[100], h[101]
+        if self.tile_type != 1:
+            raise FetchError("PMTiles archive does not hold vector tiles")
+        self._dirs = {}
+
+    def _unz(self, raw, comp):
+        return gzip.decompress(raw) if comp == 2 else raw
+
+    def _dir(self, off, ln):
+        if (off, ln) not in self._dirs:
+            self._dirs[(off, ln)] = _pm_dir(self._unz(self.fr(off, ln), self.internal))
+        return self._dirs[(off, ln)]
+
+    def tile(self, z, x, y):
+        """Decompressed MVT bytes of tile z/x/y, or None when the archive has no such tile."""
+        tid = tile_id(z, x, y)
+        off, ln = self.root_off, self.root_len
+        for _ in range(4):
+            entries = self._dir(off, ln)
+            lo, hi = 0, len(entries) - 1
+            best = None
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if entries[mid][0] <= tid:
+                    best, lo = mid, mid + 1
+                else:
+                    hi = mid - 1
+            if best is None:
+                return None
+            eid, run, length, o = entries[best]
+            if run > 0:
+                if tid >= eid + run:
+                    return None
+                return self._unz(self.fr(self.data_off + o, length), self.tile_comp)
+            off, ln = self.leaf_off + o, length
+        return None
+
+
+def decode_mvt(data):
+    """Mapbox Vector Tile -> {layer: {"extent": n, "features": [{"type": 1|2|3, "props": {...}, "geom": ...}]}}.
+    geom: type 1 = [(x, y)], type 2 = [[(x, y)..]], type 3 = [[ring, hole..]] (rings open, tile units, y down)."""
+    out = {}
+    for f, _w, lb in _pb_fields(data):
+        if f != 3:
+            continue
+        name, keys, vals, feats, extent = "", [], [], [], 4096
+        for ff, _ww, v in _pb_fields(lb):
+            if ff == 1:
+                name = v.decode("utf-8", "replace")
+            elif ff == 2:
+                feats.append(v)
+            elif ff == 3:
+                keys.append(v.decode("utf-8", "replace"))
+            elif ff == 4:
+                val = None
+                for f2, _w2, v2 in _pb_fields(v):
+                    val = {1: lambda q: q.decode("utf-8", "replace"), 2: lambda q: struct.unpack("<f", q)[0],
+                           3: lambda q: struct.unpack("<d", q)[0], 4: lambda q: q, 5: lambda q: q,
+                           6: lambda q: _zz(q), 7: lambda q: bool(q)}.get(f2, lambda q: None)(v2)
+                vals.append(val)
+            elif ff == 5:
+                extent = v
+        layer = {"extent": extent, "features": []}
+        for fb in feats:
+            tags, gtype, geo = [], 0, b""
+            for f3, _w3, v3 in _pb_fields(fb):
+                if f3 == 2:
+                    j = 0
+                    while j < len(v3):
+                        t, j = _pb_varint(v3, j)
+                        tags.append(t)
+                elif f3 == 3:
+                    gtype = v3
+                elif f3 == 4:
+                    geo = v3
+            props = {keys[tags[k]]: vals[tags[k + 1]] for k in range(0, len(tags) - 1, 2)}
+            layer["features"].append({"type": gtype, "props": props, "geom": _mvt_geom(gtype, geo)})
+        out[name] = layer
+    return out
+
+
+def _mvt_geom(gtype, geo):
+    parts, cur, cx, cy, i = [], [], 0, 0, 0
+    while i < len(geo):
+        cmd, i = _pb_varint(geo, i)
+        cmd, count = cmd & 7, cmd >> 3
+        for _ in range(count):
+            if cmd == 7:
+                if cur:
+                    parts.append(cur)
+                    cur = []
+                continue
+            dx, i = _pb_varint(geo, i)
+            dy, i = _pb_varint(geo, i)
+            cx, cy = cx + _zz(dx), cy + _zz(dy)
+            if cmd == 1 and gtype != 1 and cur:
+                parts.append(cur)
+                cur = []
+            cur.append((cx, cy))
+            if cmd == 1 and gtype == 1:
+                parts.append(cur)
+                cur = []
+    if cur:
+        parts.append(cur)
+    if gtype == 1:
+        return [p[0] for p in parts]
+    if gtype == 2:
+        return parts
+    polys = []  # surveyor area > 0 = exterior ring, < 0 = hole of the previous exterior
+    for ring in parts:
+        a = sum(ring[k][0] * ring[(k + 1) % len(ring)][1] - ring[(k + 1) % len(ring)][0] * ring[k][1] for k in range(len(ring)))
+        if a > 0 or not polys:
+            polys.append([ring])
+        else:
+            polys[-1].append(ring)
+    return polys
+
+
+def mvt_to_lonlat(z, tx, ty, extent, px, py):
+    minx, miny, maxx, maxy = tile_bounds_merc(tx, ty, z)
+    return merc_to_lonlat(minx + px / extent * (maxx - minx), maxy - py / extent * (maxy - miny))
+
+
+def _json_prop(v):
+    try:
+        return json.loads(v) if isinstance(v, str) else v
+    except ValueError:
+        return None
+
+
+def overture_latest_release():
+    """Latest Overture release id from the STAC catalog; known recent releases when the catalog is unreachable."""
+    try:
+        latest = json.loads(_http_fetch(OVERTURE_STAC, timeout=15)).get("latest")
+        if latest:
+            return [latest] + [r for r in OVERTURE_FALLBACK if r != latest]
+    except (FetchError, ValueError):
+        pass
+    return list(OVERTURE_FALLBACK)
+
+
+def overture_building(feat, z, tx, ty, extent):
+    """MVT building feature -> list of parse_overpass-style items ([] for OSM-sourced, underground, tile-clipped, malformed)."""
+    p = feat["props"]
+    if feat["type"] != 3 or p.get("is_underground") in (1, True):
+        return []
+    src = _json_prop(p.get("sources")) or []
+    if not src or any((s_.get("provider") == "osm" or s_.get("dataset") == "OpenStreetMap") for s_ in src if isinstance(s_, dict)):
+        return []  # OSM already has it (and our own OSM fetch is the authority)
+    h, fl = _num(p.get("height")), _num(p.get("num_floors"))
+    nm = (_json_prop(p.get("names")) or {}).get("primary") if p.get("names") else None
+    out = []
+    for poly in feat["geom"]:
+        pts = [pt for ring in poly for pt in ring]
+        if any(x <= 0 or y <= 0 or x >= extent or y >= extent for x, y in pts):
+            continue  # clipped at the tile border: a partial footprint would be a fabricated shape
+        rings = [[mvt_to_lonlat(z, tx, ty, extent, x, y) for x, y in ring] for ring in poly if len(ring) >= 3]
+        if rings:
+            out.append({"gtype": "Polygon", "coords": rings,
+                        "props": {"height": h, "building_levels": fl, "roof_shape": p.get("roof_shape"),
+                                  "roof_height": _num(p.get("roof_height")), "material": p.get("facade_material"), "name": nm,
+                                  "building": "yes", "is_part": 0, "shape_src": "ML_FOOTPRINT",
+                                  "height_src": "ML_HEIGHT" if (h or fl) else None, "_id": p.get("id")}})
+    return out
+
+
+def overture_roads(feat, z, tx, ty, extent):
+    """MVT transportation segment -> list of parse_overpass-style LineString items (road class mapped to OSM highway)."""
+    p = feat["props"]
+    if feat["type"] != 2 or p.get("subtype") != "road" or p.get("class") not in OVERTURE_ROADS \
+            or p.get("subclass") in ("sidewalk", "crosswalk"):
+        return []
+    nm = (_json_prop(p.get("names")) or {}).get("primary") if p.get("names") else None
+    return [{"gtype": "LineString", "coords": [mvt_to_lonlat(z, tx, ty, extent, x, y) for x, y in line],
+             "props": {"highway": p["class"], "lanes": None, "width": None, "oneway": None, "name": nm, "surface": None,
+                       "tunnel": None, "shape_src": "OVERTURE_ROAD"}} for line in feat["geom"] if len(line) >= 2]
+
+
+def fetch_overture(bbox, themes=("buildings", "roads"), max_tiles=6, log=None, progress=None, release=None):
+    """Real Overture buildings (ML-only footprints) / road segments for bbox (w, s, e, n) via HTTP-Range PMTiles reads.
+    -> {"buildings": [...], "roads": [...], "release": id}. Raises FetchError (the caller then continues with OSM only)."""
+    w, s_, e, n = bbox
+    x0, y1 = lonlat_to_tile(w, s_, OVERTURE_ZOOM)
+    x1, y0 = lonlat_to_tile(e, n, OVERTURE_ZOOM)
+    if (x1 - x0 + 1) > max_tiles or (y1 - y0 + 1) > max_tiles:
+        raise FetchError("area too large for Overture tiles (max %d x %d z%d tiles)" % (max_tiles, max_tiles, OVERTURE_ZOOM))
+    errs, out = [], None
+    for rel in ([release] if release else overture_latest_release()):
+        out = {"buildings": [], "roads": [], "release": rel}
+        try:
+            for theme, key, layer in (("buildings", "buildings", "building"), ("transportation", "roads", "segment")):
+                if key not in themes:
+                    continue
+                url = OVERTURE_TILES.format(release=rel, theme=theme)
+                rd = PMTilesReader(lambda o, ln, u=url: _http_fetch(
+                    u, timeout=40, log=log, progress=progress, headers={"Range": "bytes=%d-%d" % (o, o + ln - 1)}))
+                seen = set()
+                for tx in range(x0, x1 + 1):
+                    for ty in range(y0, y1 + 1):
+                        raw = rd.tile(OVERTURE_ZOOM, tx, ty)
+                        lay = decode_mvt(raw).get(layer) if raw else None
+                        for feat in (lay or {"features": []})["features"]:
+                            if key == "buildings":
+                                for it in overture_building(feat, OVERTURE_ZOOM, tx, ty, lay["extent"]):
+                                    bkey = (it["props"]["_id"], round(it["coords"][0][0][0], 7), round(it["coords"][0][0][1], 7))
+                                    if bkey not in seen:  # buffered neighbour tiles repeat the same feature
+                                        seen.add(bkey)
+                                        out["buildings"].append(it)
+                            else:
+                                out["roads"] += overture_roads(feat, OVERTURE_ZOOM, tx, ty, lay["extent"])
+            return out
+        except (FetchError, struct.error, ValueError, IndexError, OSError, KeyError, EOFError) as exc:
+            errs.append("%s: %s" % (rel, exc))
+    raise FetchError("Overture unavailable (%s)" % "; ".join(errs[-2:]))
+
+
+# ---------------------------------------------------- duplicate elimination (pure geometry, lon/lat or metres)
+def _cross(ax, ay, bx, by, cx, cy):
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+
+def _seg_cross(p1, p2, p3, p4, eps=1e-12):
+    d1, d2 = _cross(*p3, *p4, *p1), _cross(*p3, *p4, *p2)
+    d3, d4 = _cross(*p1, *p2, *p3), _cross(*p1, *p2, *p4)
+    return d1 * d2 < -eps and d3 * d4 < -eps  # proper crossing only: touching / shared edges do not count
+
+
+def polys_intersect(a, b):
+    """True when two simple rings overlap (proper edge crossing or one lies inside the other); sharing a border is not overlap."""
+    ax, ay = [p[0] for p in a], [p[1] for p in a]
+    bx, by = [p[0] for p in b], [p[1] for p in b]
+    if max(ax) < min(bx) or max(bx) < min(ax) or max(ay) < min(by) or max(by) < min(ay):
+        return False
+    na, nb = len(a), len(b)
+    for i in range(na):
+        for j in range(nb):
+            if _seg_cross(a[i], a[(i + 1) % na], b[j], b[(j + 1) % nb]):
+                return True
+    ca = (sum(ax) / na, sum(ay) / na)
+    cb = (sum(bx) / nb, sum(by) / nb)
+    if _pip(ca[0], ca[1], b) or _pip(cb[0], cb[1], a):
+        return True
+    return any(_pip(x, y, b) and min(_seg_dist(x, y, b[j], b[(j + 1) % nb]) for j in range(nb)) > 1e-9 for x, y in a) or \
+        any(_pip(x, y, a) and min(_seg_dist(x, y, a[j], a[(j + 1) % na]) for j in range(na)) > 1e-9 for x, y in b)
+
+
+def drop_intersecting(items, others):
+    """Items (parse_overpass polygons) that do NOT overlap any ring in `others` (outer rings, same CRS). Priority rule:
+    others (official / OSM) always win over the items (ML)."""
+    if not others:
+        return list(items)
+    cell = 0.002
+    grid = {}
+    for k, ring in enumerate(others):
+        for cx in range(int(min(p[0] for p in ring) // cell), int(max(p[0] for p in ring) // cell) + 1):
+            for cy in range(int(min(p[1] for p in ring) // cell), int(max(p[1] for p in ring) // cell) + 1):
+                grid.setdefault((cx, cy), []).append(k)
+    kept = []
+    for it in items:
+        ring = it["coords"][0]
+        cand = set()
+        for cx in range(int(min(p[0] for p in ring) // cell), int(max(p[0] for p in ring) // cell) + 1):
+            for cy in range(int(min(p[1] for p in ring) // cell), int(max(p[1] for p in ring) // cell) + 1):
+                cand.update(grid.get((cx, cy), ()))
+        if not any(polys_intersect(ring, others[k]) for k in cand):
+            kept.append(it)
+    return kept
+
+
+def new_road_runs(coords, osm_lines, buffer=4.0, step=2.0, min_run=10.0):
+    """Parts of a (lon, lat) polyline NOT within `buffer` metres of any OSM line: list of polylines (>= min_run m long),
+    each a sub-path of the real segment (sampled every `step` m, original vertices kept) - nothing is invented."""
+    lat0 = sum(p[1] for p in coords) / len(coords)
+    kx, ky = 111320.0 * math.cos(math.radians(lat0)), 110574.0
+    prj = lambda p: (p[0] * kx, p[1] * ky)
+    grid, cell = {}, 25.0
+    for line in osm_lines:
+        pl = [prj(p) for p in line]
+        for a, b in zip(pl, pl[1:]):
+            for cx in range(int((min(a[0], b[0]) - buffer) // cell), int((max(a[0], b[0]) + buffer) // cell) + 1):
+                for cy in range(int((min(a[1], b[1]) - buffer) // cell), int((max(a[1], b[1]) + buffer) // cell) + 1):
+                    grid.setdefault((cx, cy), []).append((a, b))
+
+    def covered(pt):
+        return any(_seg_dist(pt[0], pt[1], a, b) <= buffer for a, b in grid.get((int(pt[0] // cell), int(pt[1] // cell)), ()))
+    pts = [prj(p) for p in coords]
+    cum = [0.0]
+    for a, b in zip(pts, pts[1:]):
+        cum.append(cum[-1] + math.hypot(b[0] - a[0], b[1] - a[1]))
+    total = cum[-1]
+    if total <= 0:
+        return []
+
+    def at(d):
+        for k in range(1, len(cum)):
+            if d <= cum[k] or k == len(cum) - 1:
+                t = (d - cum[k - 1]) / ((cum[k] - cum[k - 1]) or 1.0)
+                t = max(0.0, min(1.0, t))
+                return (coords[k - 1][0] + (coords[k][0] - coords[k - 1][0]) * t, coords[k - 1][1] + (coords[k][1] - coords[k - 1][1]) * t)
+    ds = [i * step for i in range(int(total // step) + 1)] + ([total] if total % step else [])
+    free = [not covered(prj(at(d))) for d in ds]
+    runs, k = [], 0
+    while k < len(ds):
+        if free[k]:
+            j = k
+            while j + 1 < len(ds) and free[j + 1]:
+                j += 1
+            d0, d1 = ds[k], ds[j]
+            if d1 - d0 >= min_run:
+                runs.append([at(d0)] + [coords[v] for v in range(1, len(coords) - 1) if d0 < cum[v] < d1] + [at(d1)])
+            k = j + 1
+        else:
+            k += 1
+    return runs

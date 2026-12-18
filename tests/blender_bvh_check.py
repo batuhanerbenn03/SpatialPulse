@@ -66,7 +66,7 @@ blds = [{"id": "b%d" % i, "height": 9.0, "base_z": 0.0, "skirt_depth": 1.5, "rin
         for i, (cx, cy, ang, shape) in enumerate([(-150, 20, 0.2, "flat"), (-90, -120, 1.0, "gabled"), (30, -40, 0.0, "flat"),
                                                   (150, 100, 0.6, "hipped"), (-40, 150, 0.4, "flat"), (200, -60, 0.9, "flat")])]
 blds.append({"id": "sat", "height": 5.0, "base_z": 0.0, "skirt_depth": 0.0, "rings": [rect(-200, -150, 9, 7, 0.3)],
-             "height_src": "SAT_DETECTED", "shape_src": "SAT_DETECTED", "roof_shape": "flat"})  # satellite estimate, 5 m
+             "height_src": "ML_HEIGHT", "shape_src": "ML_FOOTPRINT", "roof_shape": "flat"})  # Overture ML height, 5 m
 parks = [feat("park", [rect(60, 60, 120, 90, 0.3), rect(60, 60, 30, 20, 0.3)[::-1]], "park", 0.25),
          feat("curb", [rect(60, 60, 120, 0.4, 0.3)], "curb", 0.35)]
 layers = [layer("Bld", "building", blds), layer("Rd", "road", roads), layer("Pk", "green", parks)]

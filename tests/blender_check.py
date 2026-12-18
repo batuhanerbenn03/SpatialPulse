@@ -59,7 +59,7 @@ E2, M2 = entry(30, 42)
 terrain = {"cols": cols, "rows": rows, "min_x": -50, "max_x": 50, "min_y": -50, "max_y": 50, "z_grid": z}
 layers = [
     layer("Bld", "building", [
-        poly("sat", [sq(-6, -40, 8, 6)], height=5.0, base_z=0.0, skirt=0.0, height_src="SAT_DETECTED", shape_src="SAT_DETECTED"),
+        poly("sat", [sq(-6, -40, 8, 6)], height=5.0, base_z=0.0, skirt=0.0, height_src="ML_HEIGHT", shape_src="ML_FOOTPRINT"),
         poly("flat", [sq(10, 10, 12, 10)], height=9.0, base_z=E1 + 0.03, skirt=E1 - (M1 - 1.5), height_src="OSM_REAL", roof_shape="flat"),
         poly("gab", [sq(30, 10, 12, 10)], height=9.0, base_z=E2 + 0.03, skirt=E2 - (M2 - 1.5), height_src="OSM_REAL", roof_shape="gabled"),
         poly("ski", [sq(10, 30, 12, 10)], height=9.0, base_z=0.0, skirt=1.5, height_src="OSM_REAL", roof_shape="skillion"),
@@ -146,9 +146,9 @@ check(not [p for p in bld.data.polygons if p.use_smooth], "building flat-shaded 
 ca = bld.data.color_attributes.get("SP_SourceColor")
 satc = [tuple(ca.data[li].color) for p in bld.data.polygons if all(-6.01 <= bld.data.vertices[i].co.x <= 2.01 and -40.01 <= bld.data.vertices[i].co.y <= -33.99 for i in p.vertices) for li in p.loop_indices]
 osmc = [tuple(ca.data[li].color) for p in bld.data.polygons if all(10 <= bld.data.vertices[i].co.x <= 22 for i in p.vertices) for li in p.loop_indices]
-check(satc and all(abs(c[0] - 0.90) < 1e-3 and abs(c[1] - 0.10) < 1e-3 and abs(c[2] - 0.80) < 1e-3 for c in satc), "SAT_DETECTED building gets the magenta Verify Source Colors tint (%d corners)" % len(satc))
+check(satc and all(abs(c[0] - 0.10) < 1e-3 and abs(c[1] - 0.80) < 1e-3 and abs(c[2] - 0.90) < 1e-3 for c in satc), "ML_HEIGHT building gets the cyan Verify Source Colors tint (%d corners)" % len(satc))
 check(osmc and all(abs(c[0] - 0.45) < 1e-3 for c in osmc), "OSM_REAL buildings keep their own colour")
-check(len(sp.LEGEND) == 6 and "SAT_DETECTED" in sp.LEGEND and "leg5" in sp._T, "legend lists SAT_DETECTED")
+check(len(sp.LEGEND) == 6 and "ML_HEIGHT" in sp.LEGEND and "leg5" in sp._T, "legend lists ML_HEIGHT")
 sz = [v.co.z - zfn(v.co.x, v.co.y) for v in bld.data.vertices if -6.01 <= v.co.x <= 2.01 and -40.01 <= v.co.y <= -33.99]
 check(min(sz) >= -1e-3 and max(sz) < 5.01 + 6 * 0.6, "SAT building: nothing underground, height 5 m from terrain")
 check(len(ter.data.vertices) == (2 * 8 + 1) ** 2 and int(ter["sp_cols"]) == 17, "terrain upsampled 9x9 -> 17x17 (5 m-ish cells)")
@@ -237,7 +237,7 @@ for terrain_on in (True, False):
     except Exception as exc:
         ok, log = False, [("EXC", repr(exc))]
     labels = [t for n_, t in log if n_ == "label" and t]
-    check(ok and any(str(t).startswith("v4.2.0 | DEM: " + ("OK" if terrain_on else "--")) for t in labels) and len(log) > 25,
+    check(ok and any(str(t).startswith("v4.3.0 | DEM: " + ("OK" if terrain_on else "--")) for t in labels) and len(log) > 25,
           "panel draw() complete, terrain=%s (%d widget calls)" % (terrain_on, len(log)))
 print("RESULT", "FAIL" if fails else "OK")
 sys.exit(1 if fails else 0)

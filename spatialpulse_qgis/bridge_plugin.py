@@ -53,7 +53,7 @@ FIELDS = {
                  "&field=material:string&field=name:string&field=building:string&field=is_part:integer"
                  "&field=height_src:string&field=shape_src:string",
     "roads": "highway:string&field=lanes:double&field=width:double&field=oneway:string&field=name:string"
-             "&field=surface:string&field=tunnel:string",
+             "&field=surface:string&field=tunnel:string&field=shape_src:string",
     "trees": "leaf_type:string&field=genus:string&field=species:string&field=height:double",
     "parks": "natural:string&field=leisure:string&field=landuse:string&field=name:string",
     "water": "natural:string&field=waterway:string&field=water:string&field=name:string",
@@ -208,12 +208,20 @@ class FetchDialog(QDialog):
         self.tiles_combo = QComboBox()
         self.tiles_combo.addItems(["OSM Harita / OSM Map (varsayılan)", "Esri World Imagery (Uydu / Satellite)"])
         lay.addWidget(self.tiles_combo)
-        self.sat_cb = QCheckBox("Eksik bina/yolları uydudan tamamla (Tahmini) / Complete missing buildings & tracks (estimate)")
-        self.sat_cb.setChecked(False)
-        self.sat_cb.setEnabled(False)  # only meaningful with Esri imagery
-        self.tiles_combo.currentIndexChanged.connect(self._sync_sat)
-        self.boxes["basemap"].toggled.connect(self._sync_sat)
-        lay.addWidget(self.sat_cb)
+        self.ml_cb = QCheckBox("Eksik bina/yolları Overture/Microsoft ML'den tamamla (gerçek açık veri, ODbL) / Complete from Overture")
+        self.ml_cb.setChecked(True)
+        lay.addWidget(self.ml_cb)
+        self.off_cb = QCheckBox("Projedeki Mevcut Vektör Katmanı Kullan (Öncelikli Resmi Veri) / Use project layer (official, wins over OSM/ML)")
+        self.off_combo = QComboBox()
+        self._off_layers = [l for l in QgsProject.instance().mapLayers().values()
+                            if isinstance(l, QgsVectorLayer) and l.geometryType() == Qgis.GeometryType.Polygon
+                            and not l.name().startswith("SP_")]
+        self.off_combo.addItems([l.name() for l in self._off_layers])
+        self.off_combo.setEnabled(False)
+        self.off_cb.setEnabled(bool(self._off_layers))
+        self.off_cb.toggled.connect(self.off_combo.setEnabled)
+        lay.addWidget(self.off_cb)
+        lay.addWidget(self.off_combo)
         lay.addWidget(QLabel("Yükseklik Modu / Height Source"))
         self.combo = QComboBox()
         self.combo.addItems(["Otomatik Uydu (GHSL/DSM) + Kentsel Analiz (Önerilen)",
@@ -234,14 +242,13 @@ class FetchDialog(QDialog):
     def selected(self):
         return [k for k, cb in self.boxes.items() if cb.isChecked()]
 
-    def _sync_sat(self, *_):
-        ok = self.tiles_combo.currentIndex() == 1 and self.boxes["basemap"].isChecked()
-        self.sat_cb.setEnabled(ok)
-        if not ok:
-            self.sat_cb.setChecked(False)
+    def ml_enabled(self):
+        return self.ml_cb.isChecked()
 
-    def sat_enabled(self):
-        return self.sat_cb.isChecked() and self.sat_cb.isEnabled()
+    def official_layer(self):
+        if self.off_cb.isChecked() and self.off_cb.isEnabled() and self._off_layers:
+            return self._off_layers[self.off_combo.currentIndex()]
+        return None
 
     def tile_source(self):
         return "esri" if self.tiles_combo.currentIndex() == 1 else "osm"
@@ -323,60 +330,14 @@ def _stitch(tiles):
     return mosaic, (left, bottom, right, top)
 
 
-def _sat_complete(tiles, bbox, osm):
-    """Esri imagery -> estimated buildings/tracks NOT in OSM (shape_src = height_src = SAT_DETECTED). Pure pixel analysis
-    (fetchers.detect_satellite) on a QImage RGB buffer; runs in the download task, touches no QGIS project objects."""
-    mosaic, (left, bottom, right, top) = _stitch(tiles)
-    w_, s_, e_, n_ = bbox
-    (mx0, my0), (mx1, my1) = fetchers.lonlat_to_merc(w_, s_), fetchers.lonlat_to_merc(e_, n_)
-    cl, cr, cb, ct = max(left, mx0), min(right, mx1), max(bottom, my0), min(top, my1)
-    if cr - cl < 20 or ct - cb < 20:
-        return {"buildings": [], "roads": []}
-    W, H = mosaic.width(), mosaic.height()
-    img = mosaic.copy(QRect(int((cl - left) / (right - left) * W), int((top - ct) / (top - bottom) * H),
-                            int((cr - cl) / (right - left) * W), int((ct - cb) / (top - bottom) * H)))
-    if max(img.width(), img.height()) > 640:
-        img = img.scaled(640, 640, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-    img = img.convertToFormat(QImage.Format.Format_RGB888)
-    w, h, stride = img.width(), img.height(), img.bytesPerLine()
-    bits = img.constBits()
-    try:
-        rgb = bytes(bits.asstring(img.sizeInBytes()))
-    except AttributeError:  # pragma: no cover (Qt6 memoryview)
-        rgb = bytes(bits)
-    m_px = (cr - cl) / w * math.cos(math.radians((s_ + n_) / 2.0))
-
-    def to_px(lon, lat):
-        mx, my = fetchers.lonlat_to_merc(lon, lat)
-        return (mx - cl) / (cr - cl) * w, (ct - my) / (ct - cb) * h
-    polys = [[[to_px(*p) for p in ring] for ring in it["coords"]] for it in (osm or {}).get("buildings", [])
-             if it["gtype"] == "Polygon"]
-    lines = [([to_px(*p) for p in it["coords"]],
-              (fetchers.road_width((it["props"].get("highway") or "residential").lower()) / 2.0 + 1.5) / m_px)
-             for it in (osm or {}).get("roads", []) if it["gtype"] == "LineString"]
-    mask = fetchers.rasterize_mask(w, h, polys, lines, grow=max(1, int(round(1.5 / m_px))))
-    found = fetchers.detect_satellite(rgb, w, h, stride, mask, m_px)
-
-    def ll(pt):
-        return fetchers.merc_to_lonlat(cl + pt[0] / w * (cr - cl), ct - pt[1] / h * (ct - cb))
-    bprops = {"building_levels": None, "roof_shape": None, "roof_height": None, "material": None, "name": None,
-              "building": "yes", "is_part": 0, "height_src": "SAT_DETECTED", "shape_src": "SAT_DETECTED"}
-    rprops = {"highway": "track", "lanes": None, "width": None, "oneway": None, "name": None, "surface": "ground",
-              "tunnel": None}
-    return {"buildings": [{"gtype": "Polygon", "coords": [[ll(c) for c in b["corners"]]],
-                           "props": dict(bprops, height=b["height"])} for b in found["buildings"]],
-            "roads": [{"gtype": "LineString", "coords": [ll(p) for p in t["pts"]], "props": dict(rprops)}
-                      for t in found["tracks"]]}
-
-
 class _FetchTask(QgsTask):
     """Background download (stdlib only, no QGIS objects touched): Overpass + parse + Terrarium DEM GeoTIFF."""
 
-    def __init__(self, bbox, kinds, want_dem, need_roads, on_done, want_tiles=False, tile_source="osm", want_sat=False):
+    def __init__(self, bbox, kinds, want_dem, need_roads, on_done, want_tiles=False, tile_source="osm", want_ml=False):
         super().__init__("SpatialPulse: OSM + DEM", getattr(QgsTask, "Flag", QgsTask).CanCancel)
         self.bbox, self.kinds, self.want_dem, self.need_roads, self.on_done = bbox, kinds, want_dem, need_roads, on_done
-        self.want_tiles, self.tiles, self.tile_source = want_tiles or want_sat, None, tile_source
-        self.want_sat, self.sat = want_sat, None
+        self.want_tiles, self.tiles, self.tile_source = want_tiles, None, tile_source
+        self.want_ml, self.ml = want_ml, None
         self.osm, self.roads_est, self.dem_pack, self.errors, self.cancelled = None, [], None, [], False
         self._n = 0
 
@@ -409,11 +370,13 @@ class _FetchTask(QgsTask):
                     self.tiles = fetchers.fetch_osm_tiles(self.bbox, progress=self._tick, source=self.tile_source)
                 except fetchers.FetchError as exc:
                     self.errors.append("Basemap download failed: %s" % exc)
-                if self.want_sat and self.tiles:
-                    try:
-                        self.sat = _sat_complete(self.tiles, self.bbox, self.osm)
-                    except Exception as exc:
-                        self.errors.append("Satellite completion failed: %s" % exc)
+            if self.want_ml:  # real Overture data only; any failure -> OSM-only, nothing is invented
+                try:
+                    themes = [t for t in ("buildings", "roads") if t in self.kinds]
+                    self.ml = fetchers.fetch_overture(self.bbox, themes, progress=self._tick) if themes else None
+                except Exception as exc:
+                    self.ml = None
+                    self.errors.append("Overture unavailable, continuing with OSM only: %s" % exc)
             return True
         except _Cancelled:
             self.cancelled = True
@@ -718,7 +681,7 @@ class SpatialPulsePlugin:
         want = dlg.selected()
         if not want:
             return False
-        mode, floors = dlg.mode(), dlg.floors()
+        mode, floors, official = dlg.mode(), dlg.floors(), dlg.official_layer()
         w, s, e, n = bbox = self._canvas_bbox()
         kw, kh = (e - w) * 111.32 * math.cos(math.radians((s + n) / 2)), (n - s) * 110.57
         if e - w > WARN_EXTENT_DEG or n - s > WARN_EXTENT_DEG:
@@ -736,14 +699,14 @@ class SpatialPulsePlugin:
             return False
         fetchers.NOTES.clear()
         need_roads = "buildings" in kinds and "roads" not in kinds and mode == 1  # road classes for the urban estimate
-        task = _FetchTask(bbox, kinds, "dem" in want, need_roads, want_tiles="basemap" in want, tile_source=dlg.tile_source(), want_sat=dlg.sat_enabled(), on_done=
-                          lambda ok, t=None: self._fetch_done(self._task, ok, bbox, kinds, mode, floors))
+        task = _FetchTask(bbox, kinds, "dem" in want, need_roads, want_tiles="basemap" in want, tile_source=dlg.tile_source(), want_ml=dlg.ml_enabled(), on_done=
+                          lambda ok, t=None: self._fetch_done(self._task, ok, bbox, kinds, mode, floors, official))
         self._task = task
         self._msg("Downloading in background (see QGIS task manager) / Arka planda indiriliyor...")
         QgsApplication.taskManager().addTask(task)
         return True
 
-    def _fetch_done(self, task, ok, bbox, kinds, mode, floors):
+    def _fetch_done(self, task, ok, bbox, kinds, mode, floors, official=None):
         """Main thread, after the QgsTask finished: build SP_* layers only if everything succeeded (no partials)."""
         self._task = None
         errors = list(task.errors)
@@ -757,7 +720,13 @@ class SpatialPulsePlugin:
                                       else "Map data (c) OpenStreetMap contributors"))
         try:
             osm = task.osm
+            off_rings = self._official_rings(official)
+            if official is not None:
+                self._mark_official(official)
+                self._msg("Resmi katman önceliği / Official layer wins: %s (%d footprints)" % (official.name(), len(off_rings)))
             if osm is not None:
+                if off_rings and "buildings" in kinds:
+                    osm["buildings"] = fetchers.drop_intersecting(osm["buildings"], off_rings)
                 if "buildings" in kinds:
                     counts = self._estimate_heights(osm["buildings"], osm["roads"] if "roads" in kinds else task.roads_est,
                                                     mode, floors, bbox, lambda *a, **k: None)
@@ -775,13 +744,7 @@ class SpatialPulsePlugin:
                             made.append((self._make_layer(k, "LineString", "SP_Waterways", lines), k))
                     if items:
                         made.append((self._make_layer(k, gt[k], names[k], items), k))
-                if task.sat:  # estimated, clearly separated from OSM: own layers, height_src/shape_src = SAT_DETECTED
-                    if task.sat["buildings"]:
-                        made.append((self._make_layer("buildings", "Polygon", "SP_Buildings_SAT", task.sat["buildings"]), "buildings"))
-                    if task.sat["roads"]:
-                        made.append((self._make_layer("roads", "LineString", "SP_Roads_SAT", task.sat["roads"]), "roads"))
-                    self._msg("Satellite estimate (SAT_DETECTED): %d buildings, %d tracks - verify before use."
-                              % (len(task.sat["buildings"]), len(task.sat["roads"])), Qgis.MessageLevel.Warning)
+                made += self._ml_layers(task, osm, kinds, bbox, mode, floors, off_rings)
                 for lyr, k in made:
                     self._add_layer(lyr, k)
                 self.fetch_bbox = bbox
@@ -806,6 +769,60 @@ class SpatialPulsePlugin:
         for text in errors + list(fetchers.NOTES):
             self._msg(text, Qgis.MessageLevel.Warning)
 
+    @staticmethod
+    def _official_rings(layer):
+        """Outer rings (lon, lat) of the user's official polygon layer (priority over OSM and ML)."""
+        if layer is None:
+            return []
+        xf = QgsCoordinateTransform(layer.crs() if layer.crs().isValid() else QgsProject.instance().crs(),
+                                    QgsCoordinateReferenceSystem("EPSG:4326"), QgsProject.instance())
+        rings = []
+        for f in layer.getFeatures():
+            try:
+                g = QgsGeometry(f.geometry())
+                g.transform(xf)
+                polys = g.asMultiPolygon() if g.isMultipart() else [g.asPolygon()]
+                rings += [[(p.x(), p.y()) for p in pg[0][:-1]] for pg in polys if pg and len(pg[0]) > 3]
+            except Exception:
+                continue
+        return rings
+
+    @staticmethod
+    def _mark_official(layer):
+        layer.setCustomProperty("sp_kind", "buildings")
+        layer.setCustomProperty("sp_official", True)
+
+    def _ml_layers(self, task, osm, kinds, bbox, mode, floors, off_rings):
+        """SP_Buildings_ML / SP_Roads_ML from real Overture records: priority official > OSM > ML; nothing is invented."""
+        ml, made, nb = task.ml, [], 0
+        if not ml:
+            return made
+        if "buildings" in kinds and ml["buildings"]:
+            ob = (osm["buildings"] if osm else [])
+            others = off_rings + [it["coords"][0] for it in ob if it["gtype"] == "Polygon"]
+            b = _clip_items(fetchers.drop_intersecting(ml["buildings"], others), bbox, "buildings")
+            need = [it for it in b if it["props"].get("height_src") != "ML_HEIGHT"]
+            if need:
+                self._estimate_heights(need, osm["roads"] if (osm and "roads" in kinds) else task.roads_est,
+                                       mode, floors, bbox, lambda *a, **k: None)
+            for it in b:
+                it["props"]["shape_src"] = "ML_FOOTPRINT"
+            nb = len(b)
+            if b:
+                made.append((self._make_layer("buildings", "Polygon", "SP_Buildings_ML", b), "buildings"))
+        roads = []
+        if "roads" in kinds and ml["roads"]:
+            lines = [it["coords"] for it in (osm["roads"] if osm else []) if it["gtype"] == "LineString"]
+            for it in _clip_items(ml["roads"], bbox, "roads"):
+                parts = fetchers.new_road_runs(it["coords"], lines) if lines else [it["coords"]]
+                for run in parts:
+                    roads.append({"gtype": "LineString", "coords": run, "props": dict(it["props"])})
+            if roads:
+                made.append((self._make_layer("roads", "LineString", "SP_Roads_ML", roads), "roads"))
+        self._msg("Overture %s (ODbL, (c) OpenStreetMap/Overture Maps Foundation, Microsoft ML Buildings): %d bina (ML_FOOTPRINT), %d yol (OVERTURE_ROAD)"
+                  % (ml.get("release", ""), nb, len(roads)), Qgis.MessageLevel.Info)
+        return made
+
     # ------------------------------------------------------------ public API
     def send_to_blender(self):
         """Toolbar 2: all visible SP_* vector layers (whole layers); otherwise the active layer."""
@@ -813,7 +830,7 @@ class SpatialPulsePlugin:
         root = proj.layerTreeRoot()
         layers = []
         for lyr in proj.mapLayers().values():
-            if isinstance(lyr, QgsVectorLayer) and lyr.name().startswith("SP_"):
+            if isinstance(lyr, QgsVectorLayer) and (lyr.name().startswith("SP_") or lyr.customProperty("sp_official")):
                 node = root.findLayer(lyr.id())
                 if (node is not None and node.isVisible() and lyr.featureCount() > 0
                         and not lyr.extent().isNull()):
@@ -961,7 +978,7 @@ class SpatialPulsePlugin:
         if category == "building":
             items = self._drop_covered_outlines(items, fmap)
         return {"layer": layer, "name": sanitize_name(layer.name()), "category": category, "items": items,
-                "bbox": bbox, "fmap": fmap}
+                "bbox": bbox, "fmap": fmap, "official": bool(layer.customProperty("sp_official"))}
 
     @staticmethod
     def _is_part(f, fmap):
@@ -1285,7 +1302,7 @@ class SpatialPulsePlugin:
                         h, on_top = (k * 3.0, True) if k else (6.0, False)
                     hs = _str(f, fmap, "height_src")
                     if hs not in fetchers.HEIGHT_SRC:  # layers without provenance: real attribute -> OSM_REAL
-                        hs = "OSM_REAL" if (h != 6.0 or on_top or self._num(f, fmap, HEIGHT_KEYS)) else "DEFAULT_6M"
+                        hs = "USER_VERIFIED" if (prep.get("official") and (h != 6.0 or on_top)) else "OSM_REAL" if (h != 6.0 or on_top or self._num(f, fmap, HEIGHT_KEYS)) else "DEFAULT_6M"
                     extra = {"height_src": hs,
                              "shape_src": _str(f, fmap, "shape_src") or fetchers.decide_shape_src(_str(f, fmap, "roof_shape"), hs),
                              "roof_shape": _str(f, fmap, "roof_shape"),
