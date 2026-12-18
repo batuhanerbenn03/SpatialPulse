@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""SpatialPulse built-in Street PiP inspector (GPL-2.0). No other QGIS plugin needed.
+"""SpatialPulse built-in Street PiP inspector (GPL-2.0). No other QGIS plugin, no QtWebEngine, no browser.
 
-Click / drag on the map: a floating, resizable PiP window shows the nearest free street photo (KartaView / Mapillary token)
-looking the dragged way and the map shows the live view cone (FOV). [AI ile Kareyi Oku] grabs the PiP frame and sends it
-to the free VLM chain; [Onayla] writes the read values to the building (height_src USER_VERIFIED, facade_src USER_VLM).
+Click / drag on the map: a floating, resizable PiP window shows the street photo (Google Street View key / KartaView / Mapillary token) in a QLabel
+looking the dragged way and the map shows the live view cone (FOV). [AI ile Kareyi Oku] sends the shown frame bytes
+to the VLM chain; [Onayla] writes the read values to the building (height_src USER_VERIFIED, facade_src USER_VLM).
 All decisions live in PipController (pure Python, unit tested); the Qt classes below are thin glue (not run headless).
 """
 import html
@@ -12,14 +12,9 @@ import math
 from qgis.core import (Qgis, QgsApplication, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsField,
                        QgsGeometry, QgsPointXY, QgsProject, QgsTask, QgsVectorLayer)
 from qgis.gui import QgsMapToolEmitPoint, QgsRubberBand
-from qgis.PyQt.QtCore import QBuffer, QByteArray, QIODevice, QVariant, Qt
-from qgis.PyQt.QtGui import QColor
+from qgis.PyQt.QtCore import QVariant, Qt
+from qgis.PyQt.QtGui import QColor, QPixmap
 from qgis.PyQt.QtWidgets import QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout
-
-try:
-    from qgis.PyQt.QtWebEngineWidgets import QWebEngineView
-except ImportError:  # pragma: no cover - QtWebEngine missing: photo opens in the browser, AI still works
-    QWebEngineView = None
 
 try:
     from . import twin
@@ -31,36 +26,37 @@ DBL_FIELDS = ("height",)
 
 
 class PipController:
-    """Pure state machine behind the PiP window (no Qt): view -> photos -> grab -> VLM -> confirm."""
+    """Pure state machine behind the PiP window (no Qt): view -> photos -> frame bytes -> VLM -> confirm."""
 
-    def __init__(self, chain_fn, photo_fns, grab_fn=None, cache_dir=None, fov=90.0, rng=45.0):
-        self.chain_fn, self.photo_fns, self.grab_fn, self.cache_dir = chain_fn, photo_fns, grab_fn, cache_dir
+    def __init__(self, chain_fn, sources, cache_dir=None, fov=90.0, rng=45.0):
+        self.chain_fn, self.sources, self.cache_dir = chain_fn, sources, cache_dir
         self.fov, self.rng = fov, rng
         self.lon = self.lat = None
         self.heading = 0.0
-        self.photos, self.idx, self.result, self.provider = [], 0, None, None
+        self.photos, self.idx, self.result, self.provider, self.frame = [], 0, None, None, None
 
     def set_view(self, lon, lat, heading):
         self.lon, self.lat, self.heading = lon, lat, heading % 360.0
-        self.result = None
+        self.result, self.frame = None, None
         return twin.fov_polygon(lon, lat, self.heading, self.fov, self.rng)
 
     def refresh_photos(self):
-        """Nearest photos to the point, those looking within +-35 deg of the dragged heading first."""
+        """Candidate photos for the point: Street View aimed along the dragged heading first, then the nearest others
+        looking within +-35 deg. Sources are the same ones the batch pipeline uses (Google -> KartaView -> Mapillary)."""
         view = {"lat": self.lat, "lon": self.lon, "heading": self.heading}
         found = []
-        for fn in self.photo_fns:
+        for fn in self.sources:
             try:
-                found += fn(self.lat, self.lon)
+                found += fn(view)
             except twin.FetchError:
                 continue
         kx, ky = twin._kxy(self.lat)
 
         def key(p):
             d = math.hypot((p["lon"] - self.lon) * kx, (p["lat"] - self.lat) * ky)
-            return (twin.angle_diff(p["heading"], view["heading"]) > twin.PHOTO_TOL, d)
+            return (not p.get("aimed") and twin.angle_diff(p["heading"], view["heading"]) > twin.PHOTO_TOL, d)
         self.photos = sorted([p for p in found if p.get("url")], key=key)[:12]
-        self.idx = 0
+        self.idx, self.frame = 0, None
         return self.photos
 
     def current(self):
@@ -69,17 +65,17 @@ class PipController:
     def step(self, delta):
         if self.photos:
             self.idx = (self.idx + delta) % len(self.photos)
+            self.frame = None
         return self.current()
 
-    def grab_jpeg(self):
-        """Frame of the PiP widget; falls back to the downloaded photo when grabbing is unavailable (no WebEngine)."""
-        data = self.grab_fn() if self.grab_fn else None
-        if data:
-            return data
-        p = self.current()
-        if p is None:
-            raise twin.FetchError("no street photo here")
-        return twin.fetch_photo(p, self.cache_dir)
+    def frame_bytes(self):
+        """JPEG bytes of the shown photo (downloaded once, memory only for Google); the AI reads exactly these bytes."""
+        if self.frame is None:
+            p = self.current()
+            if p is None:
+                raise twin.FetchError("no street photo here")
+            self.frame = twin.fetch_photo(p, self.cache_dir)
+        return self.frame
 
     def read(self, jpeg, area_m2, log=None):
         """AI ile Kareyi Oku: jpeg -> free VLM chain -> stage 1 + 2. Stores and returns the vlm dict."""
@@ -136,7 +132,7 @@ def write_props(layer, fid, props):
 
 
 class _ReadTask(QgsTask):
-    """VLM call off the UI thread (frame already grabbed on the main thread)."""
+    """VLM call off the UI thread (frame bytes already downloaded)."""
 
     def __init__(self, ctl, jpeg, area, on_done):
         super().__init__("SpatialPulse: AI facade read", getattr(QgsTask, "Flag", QgsTask).CanCancel)
@@ -145,8 +141,27 @@ class _ReadTask(QgsTask):
     def run(self):
         try:
             if self.jpeg is None:
-                self.jpeg = self.ctl.grab_jpeg()
+                self.jpeg = self.ctl.frame_bytes()
             self.ctl.read(self.jpeg, self.area, self.log.append)
+            return True
+        except Exception as exc:  # never crash QGIS
+            self.error = str(exc)
+            return False
+
+    def finished(self, ok):
+        self.on_done(ok, self.error)
+
+
+class _PhotoTask(QgsTask):
+    """Downloads the shown photo off the UI thread (no browser / web view)."""
+
+    def __init__(self, ctl, on_done):
+        super().__init__("SpatialPulse: street photo", getattr(QgsTask, "Flag", QgsTask).CanCancel)
+        self.ctl, self.on_done, self.error = ctl, on_done, None
+
+    def run(self):
+        try:
+            self.ctl.frame_bytes()
             return True
         except Exception as exc:  # never crash QGIS
             self.error = str(exc)
@@ -202,12 +217,11 @@ class PipWindow(QDialog):
         self.setWindowTitle("SpatialPulse - Sokak / Street PiP")
         self.resize(460, 380)
         lay = QVBoxLayout(self)
-        if QWebEngineView is not None:
-            self.view = QWebEngineView()
-            lay.addWidget(self.view, 1)
-        else:
-            self.view = None
-            lay.addWidget(QLabel("QtWebEngine yok: foto tarayıcıda açılır / photo opens in the browser"), 1)
+        self.view = QLabel("")
+        self.view.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.view.setMinimumSize(240, 180)
+        self.view.setStyleSheet("background:#111;color:#bbb")
+        lay.addWidget(self.view, 1)
         nav = QHBoxLayout()
         self.prev, self.next = QPushButton("◀"), QPushButton("▶")
         self.info = QLabel("Haritada tıkla / sürükle (bakış yönü) — click / drag on the map")
@@ -259,31 +273,29 @@ class PipWindow(QDialog):
 
     def _show(self, photo):
         if photo is None:
-            self.info.setText("Bu noktada ücretsiz sokak fotoğrafı yok / no free street photo here")
+            self.view.clear()
+            self.info.setText("Bu noktada sokak fotoğrafı yok / no street photo here")
             return
-        self.info.setText("%s  %d/%d  bakış %d°  (%s)" % (photo["src"], self.ctl.idx + 1, len(self.ctl.photos),
-                                                         photo["heading"], "CC-BY-SA"))
-        if self.view is not None:
-            self.view.setHtml('<html><body style="margin:0;background:#111"><img src="%s" style="width:100%%"></body></html>'
-                              % html.escape(photo["url"], quote=True))
+        self.info.setText("%s  %d/%d  bakış %d°" % (photo["src"], self.ctl.idx + 1, len(self.ctl.photos), photo["heading"]))
+        self.view.setText("indiriliyor… / loading…")
+        self._ptask = _PhotoTask(self.ctl, self._photo_done)
+        QgsApplication.taskManager().addTask(self._ptask)
+
+    def _photo_done(self, ok, err):
+        if not ok or not self.ctl.frame:
+            self.view.setText("Foto alınamadı / photo unavailable")
+            return
+        pm = QPixmap()
+        pm.loadFromData(self.ctl.frame)
+        self.view.setPixmap(pm.scaled(self.view.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
 
     def _area(self):
         return twin.ring_area_m2(self.building[2]) if self.building else 200.0
 
     def read(self):
-        jpeg = None
-        if self.view is not None:  # grab on the main thread; falls back to the photo bytes inside the task
-            try:
-                buf, arr = QBuffer(), QByteArray()
-                buf.setBuffer(arr)
-                buf.open(QIODevice.OpenModeFlag.WriteOnly)
-                self.view.grab().save(buf, "JPG", 88)
-                jpeg = bytes(arr) or None
-            except Exception:
-                jpeg = None
         self.read_btn.setEnabled(False)
         self.out.setText("AI okuyor… / reading…")
-        self._task = _ReadTask(self.ctl, jpeg, self._area(), self._read_done)
+        self._task = _ReadTask(self.ctl, self.ctl.frame, self._area(), self._read_done)  # frame bytes already downloaded
         QgsApplication.taskManager().addTask(self._task)
 
     def _read_done(self, ok, err):

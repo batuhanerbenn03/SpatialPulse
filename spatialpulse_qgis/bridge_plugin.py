@@ -251,11 +251,20 @@ class FetchDialog(QDialog):
             row.addWidget(btn)
             tl.addLayout(row)
             self.twin_keys[name] = le
+        self.twin_google = QLineEdit(str(st.value("SpatialPulse/twin/streetview_key", "") or ""))
+        self.twin_google.setEchoMode(QLineEdit.EchoMode.Password)
+        self.twin_google.setPlaceholderText("Google Maps Street View API anahtarı (Static+Metadata, faturalı hesap) - ayrı bir anahtar")
+        gbtn = QPushButton("[Street View Anahtarı Al]")
+        gbtn.clicked.connect(lambda *_: QDesktopServices.openUrl(QUrl("https://console.cloud.google.com/google/maps-apis/credentials")))
+        tl.addWidget(self.twin_google)
+        tl.addWidget(gbtn)
         self.twin_mapillary = QLineEdit(str(st.value("SpatialPulse/twin/mapillary", "") or ""))
         self.twin_mapillary.setPlaceholderText("Mapillary token (ücretsiz, isteğe bağlı) - KartaView anahtarsız")
         tl.addWidget(self.twin_mapillary)
-        tl.addWidget(QLabel("Gizlilik: bulut seçilirse cephe fotoğrafı o servise gider; Ollama yereldir. "
-                            "Fotoğraf: KartaView/Mapillary CC-BY-SA."))
+        tl.addWidget(QLabel("Tam otonom: Street View (varsa) -> KartaView -> Mapillary -> Gemini zinciri, arka planda. Street View Static "
+                            "indirmeleri Google'da ücretlendirilebilir (çalıştırma başına en çok %d; kapsama yoksa indirilmez). "
+                            "Google görüntüsü diske yazılmaz. Bulut seçilirse foto o servise gider; Ollama yereldir. "
+                            "KartaView/Mapillary: CC-BY-SA." % twin.MAX_TWIN))
         lay.addWidget(self.twin_box)
         lay.addWidget(QLabel("Yükseklik Modu / Height Source"))
         self.combo = QComboBox()
@@ -287,8 +296,10 @@ class FetchDialog(QDialog):
             st.setValue("SpatialPulse/twin/key_" + k, v)
         st.setValue("SpatialPulse/twin/provider", self.PROVIDERS[self.twin_primary.currentIndex()])
         st.setValue("SpatialPulse/twin/mapillary", self.twin_mapillary.text().strip())
+        st.setValue("SpatialPulse/twin/streetview_key", self.twin_google.text().strip())
         primary = self.PROVIDERS[self.twin_primary.currentIndex()]
-        return {"chain": twin.build_chain(primary, keys), "mapillary": self.twin_mapillary.text().strip()}
+        return {"chain": twin.build_chain(primary, keys), "mapillary": self.twin_mapillary.text().strip(),
+                "google": self.twin_google.text().strip()}
 
     def ml_enabled(self):
         return self.ml_cb.isChecked()
@@ -430,8 +441,7 @@ class _FetchTask(QgsTask):
                 try:
                     roads = self.osm.get("roads") if "roads" in self.kinds else self.roads_est
                     cfg = self.twin_cfg
-                    fns = [twin.kartaview_nearby] + ([lambda la, lo, t=cfg["mapillary"]: twin.mapillary_nearby(la, lo, t)]
-                                                     if cfg["mapillary"] else [])
+                    fns = twin.build_sources(cfg.get("google", ""), cfg.get("mapillary", ""))
                     todo = fetchers.drop_intersecting(self.osm["buildings"], self.skip_rings)  # official footprints win
                     self.twin_stats = twin.enrich_buildings(todo, roads or [], fns, cfg["chain"], self.cache_dir,
                                                             cancel=self.isCanceled, log=lambda m: len(self.errors) < 8 and self.errors.append("Twin: " + m[:160]))
@@ -544,8 +554,8 @@ class SpatialPulsePlugin:
             st = QgsSettings()
             keys = {k: str(st.value("SpatialPulse/twin/key_" + k, "") or "") for k in twin.CLOUD}
             primary = str(st.value("SpatialPulse/twin/provider", "google") or "google")
-            tok = str(st.value("SpatialPulse/twin/mapillary", "") or "")
-            fns = [twin.kartaview_nearby] + ([lambda la, lo: twin.mapillary_nearby(la, lo, tok)] if tok else [])
+            fns = twin.build_sources(str(st.value("SpatialPulse/twin/streetview_key", "") or ""),
+                                     str(st.value("SpatialPulse/twin/mapillary", "") or ""))
             ctl = street_pip.PipController(lambda: twin.build_chain(primary, keys), fns,
                                            cache_dir=os.path.join(self.plugin_dir, "cache", "facades"))
             self._pip = street_pip.PipWindow(self.iface, ctl)
@@ -792,7 +802,7 @@ class SpatialPulsePlugin:
             self._msg("A download is already running / Zaten bir indirme sürüyor.", Qgis.MessageLevel.Warning)
             return False
         fetchers.NOTES.clear()
-        need_roads = "buildings" in kinds and "roads" not in kinds and (mode == 1 or bool(twin_cfg))  # road classes for the urban estimate
+        need_roads = "buildings" in kinds and "roads" not in kinds and (mode == 1 or bool(twin_cfg) or dlg.ml_enabled())  # road classes for the urban estimate
         task = _FetchTask(bbox, kinds, "dem" in want, need_roads, want_tiles="basemap" in want, tile_source=dlg.tile_source(), want_ml=dlg.ml_enabled(), twin_cfg=twin_cfg, skip_rings=self._official_rings(official),
                           cache_dir=os.path.join(self.plugin_dir, "cache", "facades"), on_done=
                           lambda ok, t=None: self._fetch_done(self._task, ok, bbox, kinds, mode, floors, official))
@@ -891,6 +901,51 @@ class SpatialPulsePlugin:
         layer.setCustomProperty("sp_kind", "buildings")
         layer.setCustomProperty("sp_official", True)
 
+    @staticmethod
+    def _trim_ml_buildings(items, road_items, bbox):
+        """ML footprints must not sit on the carriageway: difference against the buffered road centrelines (metric UTM,
+        half road_width, flat caps); remnants < 15 m2 are dropped; multi-part results become separate footprints.
+        Official / OSM buildings are never trimmed (they have priority). No roads -> unchanged."""
+        if not items or not road_items:
+            return items
+        wgs, proj = QgsCoordinateReferenceSystem("EPSG:4326"), QgsProject.instance()
+        utm = utm_crs_for((bbox[1] + bbox[3]) / 2, (bbox[0] + bbox[2]) / 2)
+        to_u, to_w = QgsCoordinateTransform(wgs, utm, proj), QgsCoordinateTransform(utm, wgs, proj)
+        bufs = []
+        for r in road_items:
+            hw = (r["props"].get("highway") or "").lower()
+            if r["gtype"] != "LineString" or hw in SKIP_HW:
+                continue
+            width = fetchers.road_width(hw or "residential", r["props"].get("width"), r["props"].get("lanes"))
+            if width < fetchers.MIN_ROAD_WIDTH or str(r["props"].get("tunnel") or "").lower() in ("yes", "true", "1"):
+                continue
+            g = QgsGeometry.fromPolylineXY([QgsPointXY(x, y) for x, y in r["coords"]])
+            g.transform(to_u)
+            bufs.append(_buf(g, width / 2.0, True))
+        roads_u = _unary(bufs)
+        if roads_u is None:
+            return items
+        out = []
+        for it in items:
+            g = QgsGeometry.fromPolygonXY([[QgsPointXY(x, y) for x, y in rg + [rg[0]]] for rg in it["coords"]]).makeValid()
+            g.transform(to_u)
+            if not g.intersects(roads_u):
+                out.append(it)
+                continue
+            cut = g.difference(roads_u)
+            if cut is None or cut.isNull() or cut.isEmpty():
+                continue
+            parts = cut.asMultiPolygon() if cut.isMultipart() else [cut.asPolygon()]
+            parts = [pg for pg in parts if pg and len(pg[0]) > 3]
+            keep = fetchers.keep_pieces([QgsGeometry.fromPolygonXY(pg).area() for pg in parts])
+            for k in keep:
+                rings = []
+                for ring in parts[k]:
+                    ll = [to_w.transform(p) for p in ring[:-1]]
+                    rings.append([(p.x(), p.y()) for p in ll])
+                out.append({"gtype": "Polygon", "coords": rings, "props": dict(it["props"])})
+        return out
+
     def _ml_layers(self, task, osm, kinds, bbox, mode, floors, off_rings):
         """SP_Buildings_ML / SP_Roads_ML from real Overture records: priority official > OSM > ML; nothing is invented."""
         ml, made, nb = task.ml, [], 0
@@ -900,6 +955,9 @@ class SpatialPulsePlugin:
             ob = (osm["buildings"] if osm else [])
             others = off_rings + [it["coords"][0] for it in ob if it["gtype"] == "Polygon"]
             b = _clip_items(fetchers.drop_intersecting(ml["buildings"], others), bbox, "buildings")
+            road_src = [it for it in (osm["roads"] if (osm and "roads" in kinds) else task.roads_est)]
+            ml_roads = [it for it in (ml["roads"] if "roads" in kinds else [])]
+            b = self._trim_ml_buildings(b, road_src + ml_roads, bbox)
             need = [it for it in b if it["props"].get("height_src") != "ML_HEIGHT"]
             if need:
                 self._estimate_heights(need, osm["roads"] if (osm and "roads" in kinds) else task.roads_est,
@@ -913,7 +971,7 @@ class SpatialPulsePlugin:
         if "roads" in kinds and ml["roads"]:
             lines = [it["coords"] for it in (osm["roads"] if osm else []) if it["gtype"] == "LineString"]
             for it in _clip_items(ml["roads"], bbox, "roads"):
-                parts = fetchers.new_road_runs(it["coords"], lines) if lines else [it["coords"]]
+                parts = fetchers.new_road_runs(it["coords"], lines, fetchers.OVERTURE_DEDUPE_BUFFER) if lines else [it["coords"]]
                 for run in parts:
                     roads.append({"gtype": "LineString", "coords": run, "props": dict(it["props"])})
             if roads:

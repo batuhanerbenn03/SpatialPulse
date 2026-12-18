@@ -1088,7 +1088,16 @@ def drop_intersecting(items, others):
     return kept
 
 
-def new_road_runs(coords, osm_lines, buffer=4.0, step=2.0, min_run=10.0):
+OVERTURE_DEDUPE_BUFFER = 2.0  # m: an Overture road within 2 m of an OSM line is the same road; a parallel side street (>2 m) is kept
+MIN_BUILDING_PIECE = 15.0     # m2: ML building remnants smaller than this after the road cut are dropped
+
+
+def keep_pieces(areas, min_area=MIN_BUILDING_PIECE):
+    """Indexes of building pieces (m2) worth keeping after the road difference."""
+    return [i for i, a in enumerate(areas) if a >= min_area]
+
+
+def new_road_runs(coords, osm_lines, buffer=OVERTURE_DEDUPE_BUFFER, step=2.0, min_run=10.0):
     """Parts of a (lon, lat) polyline NOT within `buffer` metres of any OSM line: list of polylines (>= min_run m long),
     each a sub-path of the real segment (sampled every `step` m, original vertices kept) - nothing is invented."""
     lat0 = sum(p[1] for p in coords) / len(coords)

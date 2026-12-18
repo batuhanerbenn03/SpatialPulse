@@ -45,6 +45,14 @@ class _H(BaseHTTPRequestHandler):
             return self._send(200, {"models": [{"name": "nomic-embed"}, {"name": "qwen2.5vl:7b"}]})
         if self.path.startswith("/img.jpg"):
             return self._send(200, JPEG, "image/jpeg")
+        if self.path.startswith("/maps/api/streetview/metadata"):
+            if "key=BAD" in self.path:
+                return self._send(403, {"error": "denied"})
+            if "key=NONE" in self.path:
+                return self._send(200, {"status": "ZERO_RESULTS"})
+            return self._send(200, {"status": "OK", "pano_id": "PANO1", "location": {"lat": 38.42972, "lng": 27.1300}})
+        if self.path.startswith("/maps/api/streetview"):
+            return self._send(200, JPEG * 6 if "pano=PANO1" in self.path else b"gray", "image/jpeg")
         if self.path.startswith("/2.0/photo/"):
             return self._send(200, {"result": {"data": [{"id": 7, "lat": "38.4300", "lng": "27.1300", "heading": "10",
                                                          "fileurlProc": "http://127.0.0.1:%d/img.jpg" % self.server.server_port}]}})
@@ -200,26 +208,89 @@ class NetTests(unittest.TestCase):
         self.assertEqual([p["id"] for p in out], ["mp9"])
         self.assertEqual(twin.mapillary_nearby(38.43, 27.13, ""), [])
 
+    def test_streetview_metadata_then_static(self):
+        base = "http://127.0.0.1:%d" % self.ok.server_port
+        view = {"lat": 38.43, "lon": 27.13005, "heading": 0.0}
+        ph = twin.streetview_photo(view, "KEY", base)
+        self.assertEqual(len(ph), 1)
+        self.assertTrue(ph[0]["aimed"] and ph[0]["src"] == twin.GOOGLE_SRC)
+        self.assertAlmostEqual(ph[0]["heading"], twin.bearing(27.1300, 38.42972, 27.13005, 38.43), places=3)  # pano -> facade
+        self.assertIn("pano=PANO1", ph[0]["url"])
+        self.assertIn("fov=80", ph[0]["url"])
+        self.assertIn("pitch=10", ph[0]["url"])
+        paths = [e[1] for e in _H.log if e[0] == "GET"]
+        self.assertTrue(paths[0].startswith("/maps/api/streetview/metadata"))   # free metadata first
+        self.assertFalse(any(p.startswith("/maps/api/streetview?") for p in paths))  # static (billed) not requested yet
+        self.assertEqual(twin.streetview_photo(view, "NONE", base), [])         # ZERO_RESULTS: no static download at all
+        self.assertFalse(any(e[1].startswith("/maps/api/streetview?") for e in _H.log if e[0] == "GET"))
+        with self.assertRaises(twin.FetchError) as cm:
+            twin.streetview_photo(view, "BAD", base)
+        self.assertNotIn("BAD", str(cm.exception))                               # the key never leaks into an error
+        import tempfile, os
+        d = tempfile.mkdtemp()
+        self.assertEqual(len(twin.fetch_photo(ph[0], d)), len(JPEG * 6))
+        self.assertEqual(os.listdir(d), [])                                     # Google imagery is never written to disk
+        with self.assertRaises(twin.FetchError):
+            twin.fetch_photo(dict(ph[0], url=ph[0]["url"].replace("PANO1", "X")), d)  # grey placeholder rejected
+
+    def test_source_order_google_first_then_kartaview(self):
+        srcs = twin.build_sources("K", "")
+        self.assertEqual(len(srcs), 2)
+        self.assertEqual(len(twin.build_sources("", "")), 1)
+        self.assertEqual(len(twin.build_sources("K", "T")), 3)
+
     def test_enrich_end_to_end(self):
         ring = square(27.13, 38.43)
         road = {"gtype": "LineString", "coords": [(27.1295, 38.4295), (27.1306, 38.4295)], "props": {}}
         photo = {"id": "p", "lat": 38.42972, "lon": 27.1300, "heading": 5.0, "src": "KartaView",
                  "url": "http://127.0.0.1:%d/img.jpg" % self.ok.server_port}
+        src = twin.nearby_source(lambda la, lo: [photo])
+        none = twin.nearby_source(lambda la, lo: [])
         b = lambda **p: {"gtype": "Polygon", "coords": [ring], "props": dict(p)}
         chain = self.chain()[1:]
         a, c, d = b(), b(height=60.0), b()
-        st = twin.enrich_buildings([a], [road], [lambda la, lo: [photo]], chain)
+        st = twin.enrich_buildings([a], [road], [src], chain)
         self.assertEqual(st["verified"], 1)
         self.assertEqual((a["props"]["height_src"], a["props"]["facade_src"], a["props"]["height"]),
                          ("VLM_VERIFIED", "STREET_VLM", 12.0))
-        self.assertEqual(twin.enrich_buildings([c], [road], [lambda la, lo: [photo]], chain)["verified"], 0)  # 60 m vs 4 floors
+        self.assertEqual(twin.enrich_buildings([c], [road], [src], chain)["verified"], 0)  # 60 m vs 4 floors
         self.assertNotIn("facade_src", c["props"])                           # rejected -> v4.3 data untouched
-        self.assertEqual(twin.enrich_buildings([d], [road], [lambda la, lo: []], chain)["skipped"], 1)
+        self.assertEqual(twin.enrich_buildings([d], [road], [none], chain)["skipped"], 1)
         real = b(height=12.0)
-        twin.enrich_buildings([real], [road], [lambda la, lo: [photo]], chain)
+        twin.enrich_buildings([real], [road], [src], chain)
         self.assertEqual((real["props"]["height_src"], real["props"]["height"]), ("OSM_REAL", 12.0))  # real data keeps authority
-        self.assertEqual(twin.enrich_buildings([b()], [road], [lambda la, lo: [photo]], chain, cancel=lambda: True)["tried"], 0)
-        self.assertEqual(twin.enrich_buildings([b() for _ in range(5)], [road], [lambda la, lo: [photo]], chain, max_n=2)["tried"], 2)
+        self.assertEqual(twin.enrich_buildings([b()], [road], [src], chain, cancel=lambda: True)["tried"], 0)
+        self.assertEqual(twin.enrich_buildings([b() for _ in range(5)], [road], [src], chain, max_n=2)["tried"], 2)
+
+    def test_fully_autonomous_google_to_gemini(self):
+        """Fetch-time flow: Street View (metadata+static) -> OpenAI-compatible Gemini mock -> STREET_VLM, no UI anywhere."""
+        base = "http://127.0.0.1:%d" % self.ok.server_port
+        ring = square(27.13, 38.43)
+        road = {"gtype": "LineString", "coords": [(27.1295, 38.4295), (27.1306, 38.4295)], "props": {}}
+        gem = [{"kind": "openai", "name": "google", "base": base + "/v1", "model": "gemini-2.0-flash", "key": "AIza"}]
+        _H.behaviour = {self.ok.server_port: {"reply": dict(GOOD, floors=4)}}
+        it = {"gtype": "Polygon", "coords": [ring], "props": {}}
+        google = lambda view: twin.streetview_photo(view, "KEY", base)
+        st = twin.enrich_buildings([it], [road], [google, twin.nearby_source(lambda la, lo: [])], gem)
+        self.assertEqual(st["verified"], 1)
+        self.assertEqual((it["props"]["facade_src"], it["props"]["height_src"], it["props"]["balcony_type"]),
+                         ("STREET_VLM", "VLM_VERIFIED", "protruding"))
+        post = [e for e in _H.log if e[0] == "POST"][-1]
+        self.assertEqual(post[2], "Bearer AIza")
+        self.assertTrue(post[3]["messages"][0]["content"][1]["image_url"]["url"].startswith("data:image/jpeg;base64,"))
+        # Google sees no imagery -> falls through to the next source (KartaView / Mapillary)
+        it2 = {"gtype": "Polygon", "coords": [ring], "props": {}}
+        kv = {"id": "p", "lat": 38.42972, "lon": 27.1300, "heading": 5.0, "src": "KartaView", "url": base + "/img.jpg"}
+        nogoogle = lambda view: twin.streetview_photo(view, "NONE", base)
+        self.assertEqual(twin.enrich_buildings([it2], [road], [nogoogle, twin.nearby_source(lambda la, lo: [kv])], gem)["verified"], 1)
+        # a source that keeps failing (bad key) is switched off after 3 tries, the others still work
+        bad = lambda view: twin.streetview_photo(view, "BAD", base)
+        its = [{"gtype": "Polygon", "coords": [square(27.13 + i * 0.001, 38.43)], "props": {}} for i in range(5)]
+        calls = []
+        wrapped = lambda view: (calls.append(1), bad(view))[1]
+        twin.enrich_buildings(its, [{"gtype": "LineString", "coords": [(27.1295, 38.4295), (27.1356, 38.4295)], "props": {}}],
+                              [wrapped, twin.nearby_source(lambda la, lo: [])], gem)
+        self.assertEqual(len(calls), 3)
 
 
 def _pip():
@@ -233,36 +304,49 @@ def _pip():
 class PipTests(unittest.TestCase):
     def ctl(self, **kw):
         sp = _pip()
-        return sp.PipController(lambda: [], [lambda la, lo: [
+        return sp.PipController(lambda: [], [lambda view: [
             {"id": "n", "lat": 38.4299, "lon": 27.13, "heading": 5.0, "url": "u", "src": "KartaView"},
-            {"id": "w", "lat": 38.42995, "lon": 27.13, "heading": 180.0, "url": "u", "src": "KartaView"}]], **kw)
+            {"id": "w", "lat": 38.42995, "lon": 27.13, "heading": 180.0, "url": "u", "src": "KartaView"},
+            {"id": "g", "lat": 38.4298, "lon": 27.13, "heading": 300.0, "url": "u", "src": twin.GOOGLE_SRC, "aimed": True}]], **kw)
 
-    def test_flow_grab_read_confirm(self):
-        c = self.ctl(grab_fn=lambda: JPEG)
+    def test_flow_frame_read_confirm(self):
+        c = self.ctl()
         poly = c.set_view(27.13, 38.43, 0.0)
         self.assertEqual(len(poly), 10)
-        self.assertEqual(c.refresh_photos()[0]["id"], "n")                    # matching heading first
-        self.assertEqual(c.step(1)["id"], "w")
-        with mock.patch.object(twin, "vlm_read", return_value=(twin.parse_vlm(json.dumps(GOOD))[0], "ollama")) as m:
-            vlm = c.read(c.grab_jpeg(), 150.0)
-        self.assertEqual(m.call_args[0][0], JPEG)                             # the grabbed frame goes to the VLM
+        self.assertEqual({p["id"] for p in c.refresh_photos()}, {"n", "w", "g"})
+        self.assertEqual(c.photos[-1]["id"], "w")                              # wrong heading last; aimed Street View stays first-class
+        c.frame = JPEG
+        self.assertEqual(c.frame_bytes(), JPEG)                                # no browser, no grab: the shown bytes
+        with mock.patch.object(twin, "vlm_read", return_value=(twin.parse_vlm(json.dumps(GOOD))[0], "google")) as m:
+            vlm = c.read(c.frame_bytes(), 150.0)
+        self.assertEqual(m.call_args[0][0], JPEG)
         props, why = c.confirm(150.0)
         self.assertIsNone(why)
         self.assertEqual((props["height_src"], props["facade_src"], props["height"]), ("USER_VERIFIED", "USER_VLM", 12.0))
         self.assertEqual(vlm["floors"], 4)
         c.result = twin.parse_vlm(json.dumps(dict(GOOD, floors=6)))[0]
         self.assertIsNone(c.confirm(30.0)[0])                                 # implausible for the footprint
+        self.assertIsNone(c.step(1) and c.frame)                               # stepping drops the old frame
+
+    def test_downloads_current_photo_in_memory(self):
+        srv = serve()
+        ph = {"id": "z", "lat": 38.43, "lon": 27.13, "heading": 0.0, "src": "KartaView", "url": "http://127.0.0.1:%d/img.jpg" % srv.server_port}
+        c = _pip().PipController(lambda: [], [lambda view: [ph]])
+        c.set_view(27.13, 38.43, 0.0)
+        c.refresh_photos()
+        self.assertEqual(c.frame_bytes(), JPEG)
 
     def test_read_rejected_keeps_state(self):
-        c = self.ctl(grab_fn=None)
+        c = self.ctl()
         c.set_view(27.13, 38.43, 0.0)
         with mock.patch.object(twin, "vlm_read", side_effect=twin.FetchError("occluded")):
             with self.assertRaises(twin.FetchError):
                 c.read(JPEG, 150.0)
         self.assertIsNone(c.result)
         self.assertEqual(c.confirm(150.0)[1], "nothing read yet")
-        with self.assertRaises(twin.FetchError):                              # no photo, no grab -> no invention
-            c.grab_jpeg()
+        empty = _pip().PipController(lambda: [], [lambda view: []])
+        with self.assertRaises(twin.FetchError):                              # no photo -> no invention
+            empty.frame_bytes()
 
 
 def _fake_qgis():
@@ -285,7 +369,6 @@ def _fake_qgis():
     for n in ("qgis", "qgis.core", "qgis.gui", "qgis.PyQt", "qgis.PyQt.QtCore", "qgis.PyQt.QtGui", "qgis.PyQt.QtWidgets"):
         mods[n] = Mod(n)
     mods["qgis.PyQt"].sip = mock.MagicMock()
-    mods["qgis.PyQt.QtWebEngineWidgets"] = None  # ImportError path
     return mods
 
 
@@ -308,6 +391,7 @@ class GlueImportTests(unittest.TestCase):
                 self.assertTrue(hasattr(sp, "PipController") and hasattr(sp, "PipWindow"))
                 self.assertIn("VLM_VERIFIED", fetchers.HEIGHT_SRC)
                 self.assertEqual(bp.FetchDialog.PROVIDERS, ("google", "openrouter", "groq", "ollama"))
+                self.assertFalse(hasattr(sp, "QWebEngineView"))                 # no QtWebEngine dependency any more
             finally:
                 for n in [m for m in sys.modules if m.startswith("spatialpulse_qgis")]:
                     del sys.modules[n]

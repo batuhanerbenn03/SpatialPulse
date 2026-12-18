@@ -60,6 +60,8 @@ CLOUD = {
 OLLAMA_BASE = "http://localhost:11434"
 OLLAMA_PREFER = ("qwen2.5vl", "qwen2.5-vl", "minicpm-v", "llava", "llama3.2-vision", "vision")
 KARTAVIEW_HOSTS = ("https://api.kartaview.org", "https://api.openstreetcam.org")
+GOOGLE_BASE, GOOGLE_SRC = "https://maps.googleapis.com", "Google Street View"
+GOOGLE_MIN_BYTES = 3000   # Street View "no imagery" placeholders are tiny grey frames
 
 
 # ------------------------------------------------------------------ geometry (local metric tangent plane)
@@ -121,6 +123,12 @@ def facade_view(ring, road_lines, min_edge=1.9):
     nx, ny = outward_normal(pts, i)
     heading = math.degrees(math.atan2(-nx, -ny)) % 360.0  # camera looks against the outward normal
     return {"lon": mx / kx, "lat": my / ky, "heading": heading, "edge": i, "dist_m": d, "length": L}
+
+
+def bearing(lon0, lat0, lon1, lat1):
+    """Compass bearing (deg from north, clockwise) from point 0 to point 1."""
+    kx, ky = _kxy(lat0)
+    return math.degrees(math.atan2((lon1 - lon0) * kx, (lat1 - lat0) * ky)) % 360.0
 
 
 def fov_polygon(lon, lat, heading, fov=90.0, rng=45.0, steps=8):
@@ -215,6 +223,58 @@ def mapillary_nearby(lat, lon, token, radius=45.0):
     return out
 
 
+def streetview_metadata(lat, lon, key, base=GOOGLE_BASE, radius=40):
+    """Google Street View metadata (free, not billed): nearest outdoor panorama -> {pano_id, lat, lon} | None."""
+    q = urllib.parse.urlencode({"location": "%.6f,%.6f" % (lat, lon), "radius": radius, "source": "outdoor", "key": key})
+    js = _http_json(base + "/maps/api/streetview/metadata?" + q)
+    if not isinstance(js, dict) or js.get("status") != "OK" or not js.get("pano_id"):
+        return None
+    loc = js.get("location") or {}
+    try:
+        return {"pano_id": js["pano_id"], "lat": float(loc.get("lat", lat)), "lon": float(loc.get("lng", lon))}
+    except (TypeError, ValueError):
+        return None
+
+
+def streetview_photo(view, key, base=GOOGLE_BASE):
+    """Static Street View frame aimed from the nearest panorama at the facade midpoint. The billed Static request is built
+    only after the free metadata call says imagery exists. -> [photo] | []."""
+    m = streetview_metadata(view["lat"], view["lon"], key, base)
+    if not m:
+        return []
+    heading = bearing(m["lon"], m["lat"], view["lon"], view["lat"])
+    q = urllib.parse.urlencode({"size": "640x640", "pano": m["pano_id"], "heading": "%.1f" % heading, "pitch": 10, "fov": 80,
+                                "source": "outdoor", "key": key})
+    return [{"src": GOOGLE_SRC, "id": "%s@%d" % (m["pano_id"], round(heading)), "lat": m["lat"], "lon": m["lon"],
+             "heading": heading, "url": base + "/maps/api/streetview?" + q, "aimed": True}]
+
+
+def nearby_source(fn):
+    """Adapt a (lat, lon) -> photo-list function (KartaView / Mapillary) to a source(view) with a ~50 m cell cache."""
+    cache = {}
+
+    def src(view):
+        k = (round(view["lat"] * 2000), round(view["lon"] * 2000))
+        if k not in cache:
+            try:
+                cache[k] = fn(view["lat"], view["lon"])
+            except FetchError:
+                cache[k] = []
+        return cache[k]
+    return src
+
+
+def build_sources(google_key="", mapillary_token=""):
+    """source(view) -> [photo] in priority order: Google Street View (own key) -> KartaView -> Mapillary (own token)."""
+    out = []
+    if google_key:
+        out.append(lambda view, k=google_key: streetview_photo(view, k))
+    out.append(nearby_source(kartaview_nearby))
+    if mapillary_token:
+        out.append(nearby_source(lambda la, lo, t=mapillary_token: mapillary_nearby(la, lo, t)))
+    return out
+
+
 def pick_photo(photos, view, max_m=PHOTO_MAX_M, tol=PHOTO_TOL):
     """Nearest photo within max_m of the facade whose camera compass is within +-tol of the facade view heading."""
     kx, ky = _kxy(view["lat"])
@@ -223,8 +283,8 @@ def pick_photo(photos, view, max_m=PHOTO_MAX_M, tol=PHOTO_TOL):
         if not p.get("url"):
             continue
         d = math.hypot((p["lon"] - view["lon"]) * kx, (p["lat"] - view["lat"]) * ky)
-        if d > max_m or angle_diff(p["heading"], view["heading"]) > tol:
-            continue
+        if d > max_m or (not p.get("aimed") and angle_diff(p["heading"], view["heading"]) > tol):
+            continue  # "aimed" photos (Street View) are rendered looking AT the facade: no compass tolerance applies
         if best is None or d < best[0]:
             best = (d, p)
     return best[1] if best else None
@@ -232,13 +292,14 @@ def pick_photo(photos, view, max_m=PHOTO_MAX_M, tol=PHOTO_TOL):
 
 def fetch_photo(photo, cache_dir):
     """Download (or reuse the cached) JPEG bytes -> cache/facades/<hash>.jpg."""
+    google = photo["src"] == GOOGLE_SRC  # Google imagery is never written to disk (Maps Platform terms): memory only
     name = hashlib.sha1(("%s|%s" % (photo["src"], photo["id"])).encode()).hexdigest()[:20] + ".jpg"
-    path = os.path.join(cache_dir, name) if cache_dir else None
+    path = os.path.join(cache_dir, name) if (cache_dir and not google) else None
     if path and os.path.isfile(path):
         with open(path, "rb") as fh:
             return fh.read()
     data = _http(photo["url"])
-    if len(data) < 500:
+    if len(data) < (GOOGLE_MIN_BYTES if google else 500):
         raise FetchError("photo too small")
     if path:
         try:
@@ -430,14 +491,14 @@ def read_frame(jpeg, chain, area_m2, log=None):
     return fixed, name
 
 
-def enrich_buildings(items, roads, photo_fns, chain, cache_dir=None, cancel=None, log=None, max_n=MAX_TWIN, slope_fn=None):
+def enrich_buildings(items, roads, sources, chain, cache_dir=None, cancel=None, log=None, max_n=MAX_TWIN, slope_fn=None):
     """OSM building items (parse_overpass shape) -> twin props for buildings whose street photo + VLM pass both stages.
-    photo_fns: callables (lat, lon) -> photo list. Returns {verified, tried, skipped}. Order: biggest footprints first."""
+    sources: callables source(view) -> photo list (build_sources / nearby_source). Returns {verified, tried, skipped}. Order: biggest footprints first."""
     road_lines = [it["coords"] for it in roads if it["gtype"] == "LineString"]
     cand = [(ring_area_m2(it["coords"][0]), it) for it in items if it["gtype"] == "Polygon"]
     cand.sort(key=lambda t: -t[0])
     stats = {"verified": 0, "tried": 0, "skipped": 0}
-    cell_cache = {}
+    fails = [0] * len(sources)  # a source that errors 3 times in a row (bad key, quota) is switched off for this run
     for area, it in cand[:max_n]:
         if cancel and cancel():
             break
@@ -448,14 +509,18 @@ def enrich_buildings(items, roads, photo_fns, chain, cache_dir=None, cancel=None
         stats["tried"] += 1
         try:
             photo = None
-            for fn in photo_fns:
-                ck = (id(fn), round(view["lat"] * 2000), round(view["lon"] * 2000))
-                if ck not in cell_cache:
-                    try:
-                        cell_cache[ck] = fn(view["lat"], view["lon"])
-                    except FetchError:
-                        cell_cache[ck] = []
-                photo = pick_photo(cell_cache[ck], view)
+            for si, fn in enumerate(sources):
+                if fails[si] >= 3:
+                    continue
+                try:
+                    cands = fn(view)
+                    fails[si] = 0
+                except FetchError as exc:
+                    fails[si] += 1
+                    if log:
+                        log("photo source %d: %s" % (si, exc))
+                    continue
+                photo = pick_photo(cands, view)
                 if photo:
                     break
             if not photo:

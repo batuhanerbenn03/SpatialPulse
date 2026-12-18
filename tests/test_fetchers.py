@@ -430,10 +430,23 @@ class V43OvertureTests(unittest.TestCase):
         runs = fetchers.new_road_runs(seg, osm_west)
         self.assertEqual(len(runs), 1)
         length = (runs[0][-1][0] - runs[0][0][0]) * k
-        self.assertTrue(55 < length < 62, length)  # ~100 - 40 - 4 m buffer reach
+        self.assertTrue(55 < length < 62, length)  # ~100 - 40 - 2 m buffer reach
         self.assertTrue(all(abs(p[1] - 38.4) < 1e-9 for p in runs[0]))  # points stay on the real segment
         self.assertEqual(fetchers.new_road_runs(seg, [[(27.1 - 5 / k, 38.4), (27.1 + 110 / k, 38.4)]]), [])  # duplicate: nothing new
         self.assertEqual(len(fetchers.new_road_runs(seg, [[(27.1, 38.401), (27.1 + 100 / k, 38.401)]])), 1)  # 110 m away: all new
+
+    def test_parallel_side_street_kept_with_2m_buffer(self):
+        k = 111320.0 * math.cos(math.radians(38.4))
+        seg = [(27.1 + i * 10 / k, 38.4) for i in range(0, 11)]
+        self.assertEqual(fetchers.OVERTURE_DEDUPE_BUFFER, 2.0)
+        near = lambda dy: [[(27.1 - 5 / k, 38.4 + dy / 110574.0), (27.1 + 105 / k, 38.4 + dy / 110574.0)]]
+        self.assertEqual(fetchers.new_road_runs(seg, near(1.0)), [])              # 1 m: same road, dropped
+        self.assertEqual(len(fetchers.new_road_runs(seg, near(3.0))), 1)          # 3 m parallel side street: kept (was dropped at 4 m)
+        self.assertEqual(len(fetchers.new_road_runs(seg, near(3.0), buffer=4.0)), 0)
+
+    def test_keep_pieces_after_road_cut(self):
+        self.assertEqual(fetchers.keep_pieces([120.0, 14.9, 15.0, 3.0]), [0, 2])
+        self.assertEqual(fetchers.MIN_BUILDING_PIECE, 15.0)
 
     def test_overture_failure_falls_back_cleanly(self):
         import unittest.mock as mk
