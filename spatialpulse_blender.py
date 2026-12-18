@@ -295,12 +295,65 @@ def _area(ring):
                      for i in range(len(ring)))
 
 
+def _simplify_ring(ring, tol=0.12):
+    """Maquette clean-up: Douglas-Peucker on a closed ring (drops collinear/jitter vertices <= tol m); keeps >= 3 points
+    and falls back to the original if the area would change by more than 3 %."""
+    n = len(ring)
+    if n <= 3:
+        return ring
+    cx, cy = sum(p[0] for p in ring) / n, sum(p[1] for p in ring) / n
+    i0 = max(range(n), key=lambda i: math.hypot(ring[i][0] - cx, ring[i][1] - cy))  # farthest vertex = a real corner
+    pts = ring[i0:] + ring[:i0] + [ring[i0]]
+
+    def dp(a, b):
+        best, bi = 0.0, -1
+        for i in range(a + 1, b):
+            d = _seg_dist(pts[i][0], pts[i][1], pts[a], pts[b])
+            if d > best:
+                best, bi = d, i
+        return dp(a, bi)[:-1] + dp(bi, b) if best > tol else [pts[a], pts[b]]
+    out = dp(0, len(pts) - 1)[:-1]
+    if len(out) < 3:
+        return ring
+    a0 = abs(_area(ring))
+    return out if a0 == 0 or abs(abs(_area(out)) - a0) <= 0.03 * a0 else ring
+
+
+def _footprint_zs(zfn, ring):
+    """EXACT terrain extremes under a footprint. The terrain is piecewise linear, so max/min over the polygon sit at
+    ring vertices, ring x terrain-triangle edges (grid lines + diagonals) or interior grid nodes: probe exactly those."""
+    xs, ys = [p[0] for p in ring], [p[1] for p in ring]
+    pts = list(ring) + [(sum(xs) / len(xs), sum(ys) / len(ys))]
+    g = getattr(zfn, "grid", None)
+    if g is None:
+        return [zfn(x, y) for x, y in pts]
+    x0, y0, dx, dy = g
+    fams = (lambda p: (p[0] - x0) / dx, lambda p: (p[1] - y0) / dy, lambda p: (p[0] - x0) / dx - (p[1] - y0) / dy)
+    n = len(ring)
+    for i in range(n):
+        a, b = ring[i], ring[(i + 1) % n]
+        for fam in fams:
+            c0, c1 = fam(a), fam(b)
+            if c0 == c1:
+                continue
+            for k in range(math.ceil(min(c0, c1)), math.floor(max(c0, c1)) + 1):
+                t = (k - c0) / (c1 - c0)
+                pts.append((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
+    i0, i1 = math.ceil((min(xs) - x0) / dx), math.floor((max(xs) - x0) / dx)
+    j0, j1 = math.ceil((min(ys) - y0) / dy), math.floor((max(ys) - y0) / dy)
+    if (i1 - i0 + 1) * (j1 - j0 + 1) <= 40000:
+        pts += [(x0 + i * dx, y0 + j * dy) for i in range(i0, i1 + 1) for j in range(j0, j1 + 1)
+                if _pip(x0 + i * dx, y0 + j * dy, ring)]
+    return [zfn(x, y) for x, y in pts]
+
+
 def _norm_rings(rings):
     """Cleaned rings, outer CCW, holes CW (so (dy,-dx) of every edge points away from the solid)."""
     out = []
     for i, r in enumerate((_clean_ring(r) for r in rings)):
         if len(r) < 3:
             continue
+        r = _simplify_ring(r)
         if (_area(r) > 0) != (i == 0):
             r = r[::-1]
         out.append(r)
@@ -449,7 +502,8 @@ def _build_poly(bm_main, rings, z0, total_h, ground_z=None, mat=0, roof=None, zf
         elif roof is not None and shape == "flat" and total_h > 0 and len(rings) == 1 and len(top) == 1:  # buildings only
             xs, ys = [p[0] for p in rings[0]], [p[1] for p in rings[0]]
             if min(max(xs) - min(xs), max(ys) - min(ys)) > 3 * PARAPET_T + 1.0:  # real terrace: rim wall + sunken floor
-                bmesh.ops.inset_region(bm, faces=top, thickness=PARAPET_T, depth=-PARAPET_H, use_even_offset=True,
+                top[0].normal_update()  # sink the floor against the face's own normal (orientation not guaranteed)
+                bmesh.ops.inset_region(bm, faces=top, thickness=PARAPET_T, depth=-PARAPET_H if top[0].normal.z > 0 else PARAPET_H, use_even_offset=True,
                                        use_boundary=True)
         bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
         rel = bm_main.verts.layers.float.get("sp_rel_z") or bm_main.verts.layers.float.new("sp_rel_z")
@@ -717,6 +771,7 @@ def _make_zfn():
         fx, fy = u - i, v - j
         za, zb, zc, zd = zs[j * cols + i], zs[j * cols + i + 1], zs[(j + 1) * cols + i + 1], zs[(j + 1) * cols + i]
         return za + fx * (zb - za) + fy * (zc - zb) if fx >= fy else za + fx * (zc - zd) + fy * (zd - za)
+    zfn.grid = (x0, y0, dx, dy)
     return zfn
 
 
@@ -799,6 +854,11 @@ def _build_layer(meta, feats, coll, sc):
                 n0 = len(bm_main.faces)
                 shape, rh, wall = _roof_params(f, rings)
                 bz, skirt = f.get("base_z", 0.0), f.get("skirt_depth", 0.0)
+                zfn = _state["zfn"]
+                if zfn is not None:  # sit on the REAL SP_Terrain surface (QGIS DEM samples may be missing/offset)
+                    zs = _footprint_zs(zfn, rings[0])
+                    entry = max(max(zs), sum(zs) / len(zs) + 0.25) + 0.02  # high side / flat: 0.27 m above ground
+                    bz, skirt = entry, entry - (min(zs) - 1.5)
                 mat = M_BRICK if "brick" in str(f.get("material") or "").lower() else M_PLASTER
                 if skirt > 0.01:  # dark foundation block: min corner - 1.5 m up to the entry level; body stands above it
                     _build_poly(bm_main, rings, bz - skirt, skirt, bz, M_FOUND, None)

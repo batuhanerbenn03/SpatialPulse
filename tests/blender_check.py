@@ -34,7 +34,7 @@ def layer(name, cat, feats):
 
 
 cols = rows = 9  # coastal DEM: west is sea (0 m), then a 1 m / cell slope east
-z = [0.0 if i < 3 else 120.0 + (i - 3) * 1.0 for j in range(rows) for i in range(cols)]  # Kadifekale-like hill, 1 m / 12.5 m cell
+z = [0.0 if i < 3 else 120.0 + (i - 3) * 1.0 + (3.0 if (i, j) == (5, 5) else 0.0) for j in range(rows) for i in range(cols)]  # Kadifekale-like hill, 1 m / 12.5 m cell
 
 
 def lin(x):  # terrain height at x (land)
@@ -53,7 +53,7 @@ layers = [
     layer("Bld", "building", [
         poly("flat", [sq(10, 10, 12, 10)], height=9.0, base_z=E1 + 0.03, skirt=E1 - (M1 - 1.5), height_src="OSM_REAL", roof_shape="flat"),
         poly("gab", [sq(30, 10, 12, 10)], height=9.0, base_z=E2 + 0.03, skirt=E2 - (M2 - 1.5), height_src="OSM_REAL", roof_shape="gabled"),
-        poly("ski", [sq(10, 30, 12, 10)], height=9.0, base_z=E1 + 0.03, skirt=E1 - (M1 - 1.5), height_src="OSM_REAL", roof_shape="skillion"),
+        poly("ski", [sq(10, 30, 12, 10)], height=9.0, base_z=0.0, skirt=1.5, height_src="OSM_REAL", roof_shape="skillion"),
     ]),
     layer("Rd", "road", [
         poly("a", [sq(-10, -5, 40, 8)], "asphalt", base_z=120.2, z_off=0.08, follow=True),
@@ -107,15 +107,23 @@ fnd = [V[i].co for p in bld.data.polygons if p.material_index == 7 for i in p.ve
 bf = [c for c in body if 10 <= c.x <= 22 and 10 <= c.y <= 20]
 ff = [c for c in fnd if 10 <= c.x <= 22 and 10 <= c.y <= 20]
 tmax = max(zfn(x, y) for x in (10, 16, 22) for y in (10, 15, 20))
-check(min(c.z for c in bf) >= tmax - 1e-3, "body bottom %.2f >= highest terrain under footprint %.2f" % (min(c.z for c in bf), tmax))
-check(abs(min(c.z for c in ff) - (M1 - 1.5)) < 0.05, "foundation reaches min corner - 1.5 m (%.2f)" % min(c.z for c in ff))
+tmax = max(zfn(10 + 0.5 * a, 10 + 0.5 * b) for a in range(25) for b in range(21))  # dense probe incl. the bump
+check(tmax > 124.5, "terrain bump inside footprint probed (%.2f)" % tmax)
+check(min(c.z for c in bf) >= tmax - 1e-3 and min(c.z for c in bf) - tmax < 0.35, "body bottom %.2f >= highest terrain under footprint %.2f" % (min(c.z for c in bf), tmax))
+tmin = min(zfn(10 + 0.5 * a, 10 + 0.5 * b) for a in range(25) for b in range(21))
+check(abs(min(c.z for c in ff) - (tmin - 1.5)) < 0.05, "foundation reaches lowest terrain %.2f - 1.5 m (%.2f)" % (tmin, min(c.z for c in ff)))
 check(min(c.z for c in ff) < min(zfn(10, 10), zfn(10, 20)), "foundation goes below the low-side terrain")
 top_flat = max(c.z for c in bf)
-check(abs(top_flat - (E1 + 0.03 + 9.0)) < 1e-3, "flat roof parapet rim at wall top (%.3f)" % top_flat)
+E1 = min(c.z for c in bf)  # entry level chosen from the real terrain (incl. the bump)
+check(abs(top_flat - (E1 + 9.0)) < 1e-3, "flat roof parapet rim at wall top (%.3f)" % top_flat)
 vz = sorted({round(c.z, 3) for c in bf})
-check(any(abs(v - (E1 + 0.03 + 9.0 - 0.35)) < 1e-3 for v in vz), "terrace floor 0.35 m below parapet %s" % vz[-5:])
-check(max(c.z for c in body if 30 <= c.x <= 42) > E2 + 0.03 + 9.0 - 1e-3, "gabled roof present max=%.3f exp=%.3f" % (max(c.z for c in body if 30 <= c.x <= 42), E2 + 0.03 + 9.0))
+check(any(abs(v - (E1 + 9.0 - 0.35)) < 1e-3 for v in vz), "terrace floor 0.35 m below parapet %s" % vz[-5:])
+gz = [c.z for c in body if 30 <= c.x <= 42]
+check(abs(max(gz) - min(gz) - 9.0) < 0.02, "gabled roof present (height %.2f)" % (max(gz) - min(gz)))
 sk = [c.z for c in body if 10 <= c.x <= 22 and 30 <= c.y <= 40]
+sb = [c for c in body if 10 <= c.x <= 22 and 30 <= c.y <= 40]
+tm2 = max(zfn(10 + a, 30 + b) for a in range(0, 13, 2) for b in range(0, 11, 2))
+check(min(c.z for c in sb) >= tm2 - 1e-3, "QGIS base_z=0 sabotage: body still above terrain (%.2f >= %.2f)" % (min(c.z for c in sb), tm2))
 check(max(sk) - min(sk) > 1.4, "skillion slope present")
 check(len(bld.data.materials) == 8 and not [p for p in bld.data.polygons if p.use_smooth], "building flat-shaded (sharp edges)")
 rd = [o for k, o in obs.items() if k.startswith("SP_Rd")][0]
@@ -146,5 +154,21 @@ check(tr is not None and abs(min(v.co.z for v in tr.data.vertices)) < 1e-6, "tre
 inst = [o for o in bpy.data.objects if o.get("sp_layer", "").startswith("SP_Tr")]
 check(inst and abs(inst[0].location.z - 5.0) < 1e-6, "tree instance sits at supplied z")
 check(len(bpy.data.materials) >= 8, "materials: %d" % len(bpy.data.materials))
+# flat ground (the user's "buried even on flat terrain" case): QGIS base_z=0 on a 50 m plateau
+data["terrain"]["z_grid"] = [50.0] * (cols * rows)
+for l in layers:
+    for f in l["features"]:
+        if l["meta"]["geom_category"] == "building":
+            f["base_z"], f["skirt_depth"] = 0.0, 1.5
+json.dump(data, open(sp.BRIDGE_JSON, "w"))
+assert sp.do_import()
+fb = [o for o in bpy.data.objects if o.get("sp_layer", "").startswith("SP_Bld")][0]
+bz_ = [v.co.z for p in fb.data.polygons if p.material_index != 7 for v in [fb.data.vertices[i] for i in p.vertices]]
+check(abs(min(bz_) - 50.27) < 0.02, "flat terrain: body bottom %.2f = ground + 0.27 (not buried)" % min(bz_))
+check(min(v.co.z for v in fb.data.vertices) < 50.0 - 1.4, "flat terrain: foundation block hides the seam")
+jit = [(0, 0), (5, 0.04), (10, 0), (10, 4), (10.03, 6), (10, 8), (5, 8.05), (0, 8), (0.02, 4)]
+sr = sp._simplify_ring(jit)
+check(len(sr) == 4, "maquette clean-up: %d jittery/collinear points -> %d corners" % (len(jit), len(sr)))
+check(len(sp._simplify_ring([(0, 0), (4, 0), (4, 3), (0, 3)])) == 4 and len(sp._simplify_ring([(0, 0), (1, 0.5), (2, 0)])) == 3, "real corners / tiny triangles untouched")
 print("RESULT", "FAIL" if fails else "OK")
 sys.exit(1 if fails else 0)
