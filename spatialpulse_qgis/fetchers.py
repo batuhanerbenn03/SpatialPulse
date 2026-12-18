@@ -427,7 +427,7 @@ def write_geotiff(path, width, height, rows, merc_bounds):
 
 
 # ------------------------------------------------- height-source pure helpers
-HEIGHT_SRC = ("USER_VERIFIED", "OSM_REAL", "SAT_GHSL_DSM", "URBAN_EST", "DEFAULT_6M", "MANUAL")
+HEIGHT_SRC = ("USER_VERIFIED", "OSM_REAL", "SAT_GHSL_DSM", "SAT_DETECTED", "URBAN_EST", "DEFAULT_6M", "MANUAL")
 HEIGHT_EDIT_FIELDS = ("height", "yukseklik", "h")
 FLOOR_EDIT_FIELDS = ("building_levels", "kat", "kat_adedi", "floors", "levels")
 ROAD_BONUS = {"motorway": 6.0, "trunk": 6.0, "primary": 6.0, "secondary": 4.0, "tertiary": 2.0, "unclassified": 0.0,
@@ -578,7 +578,7 @@ def road_width(hw, width_tag=None, lanes=None):
         w = lanes * 3.0 + 0.6
     else:
         w = ROAD_WIDTH.get(hw, 6.0)
-    return max(2.0, min(w, 24.0))
+    return max(2.0 if hw in WALK_CLASSES else MIN_ROAD_WIDTH, min(w, 24.0))
 
 
 def markings_allowed(hw, width):
@@ -700,3 +700,166 @@ def furniture_ok(in_walkable, in_asphalt, dist_building):
     """Lamp/tree rule: on sidewalk/median/park only, never on asphalt/crossing, >= 1.5 m from any building.
     in_walkable=None means the batch has no sidewalk/park polygons (zone test skipped)."""
     return (in_walkable is not False) and not in_asphalt and dist_building >= FURNITURE_BUILDING_GAP
+
+
+# ------------------------------------------------------------- v4.2 metric UTM / satellite completion (pure, tested)
+MIN_ROAD_WIDTH = 2.5  # carriageways are never narrower than this (walkway classes keep their own 2.0 m)
+SAT_MAX_BUILDINGS, SAT_MAX_TRACKS = 150, 40
+
+
+def utm_epsg(lat, lon):
+    """EPSG code of the local metric UTM zone (Izmir 27.1E -> 32635). Every buffer/area/width is computed there."""
+    zone = max(1, min(60, int((lon + 180.0) // 6.0) + 1))
+    return (32600 if lat >= 0 else 32700) + zone
+
+
+def mercator_scale(lat):
+    """EPSG:3857 stretches lengths by 1/cos(lat): ~1.276 at 38.4 N (real distance is 21.7 % shorter than the screen says)."""
+    return 1.0 / math.cos(math.radians(lat))
+
+
+def merc_to_lonlat(mx, my):
+    r = 6378137.0
+    return math.degrees(mx / r), math.degrees(2.0 * math.atan(math.exp(my / r)) - math.pi / 2.0)
+
+
+def sat_pixel_class(r, g, b):
+    """'roof' (terracotta / bright concrete), 'soil' (tan earth track) or None (vegetation, shadow, asphalt, water)."""
+    mx, mn = max(r, g, b), min(r, g, b)
+    if mx < 70:
+        return None
+    sat = (mx - mn) / mx
+    if g >= r and g >= b and g - mn > 12:
+        return None
+    if r >= g >= b and r - b >= 38 and r >= 110 and sat >= 0.25:
+        return "roof"
+    if mx >= 175 and sat <= 0.18:
+        return "roof"
+    if r >= g >= b and 18 <= r - b < 38 and 130 <= mx <= 215 and 0.12 <= sat <= 0.30:
+        return "soil"
+    return None
+
+
+def rasterize_mask(w, h, polys=(), lines=(), grow=0):
+    """bytearray w*h: 1 inside pixel polygons (even-odd, holes allowed) or within half-width of pixel polylines.
+    polys: [[ring, ring..]] with rings of (x, y) pixels; lines: [(pts, half_width_px)]; grow: dilation in pixels."""
+    m = bytearray(w * h)
+    for rings in polys:
+        edges = [(ring[i], ring[(i + 1) % len(ring)]) for ring in rings for i in range(len(ring))]
+        ys = [p[1] for ring in rings for p in ring]
+        for y in range(max(0, int(min(ys))), min(h, int(max(ys)) + 1)):
+            yc, xs = y + 0.5, []
+            for (x0, y0), (x1, y1) in edges:
+                if (y0 > yc) != (y1 > yc):
+                    xs.append(x0 + (yc - y0) * (x1 - x0) / (y1 - y0))
+            xs.sort()
+            for a, b in zip(xs[0::2], xs[1::2]):
+                for x in range(max(0, int(math.ceil(a - 0.5))), min(w, int(math.floor(b - 0.5)) + 1)):
+                    m[y * w + x] = 1
+    for pts, hw in lines:
+        rr = max(1, int(math.ceil(hw)))
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            n = max(1, int(math.hypot(x1 - x0, y1 - y0) / 0.5))
+            for k in range(n + 1):
+                cx, cy = x0 + (x1 - x0) * k / n, y0 + (y1 - y0) * k / n
+                for dy in range(-rr, rr + 1):
+                    for dx in range(-rr, rr + 1):
+                        x, y = int(cx) + dx, int(cy) + dy
+                        if 0 <= x < w and 0 <= y < h and dx * dx + dy * dy <= hw * hw + 1:
+                            m[y * w + x] = 1
+    if grow > 0:  # separable dilation: rows, then columns
+        t = bytearray(w * h)
+        for y in range(h):
+            for x in range(w):
+                if m[y * w + x]:
+                    for xx in range(max(0, x - grow), min(w, x + grow + 1)):
+                        t[y * w + xx] = 1
+        m = bytearray(w * h)
+        for x in range(w):
+            for y in range(h):
+                if t[y * w + x]:
+                    for yy in range(max(0, y - grow), min(h, y + grow + 1)):
+                        m[yy * w + x] = 1
+    return m
+
+
+def _components(cls, w, h, wanted):
+    seen, out = bytearray(w * h), []
+    for s in range(w * h):
+        if seen[s] or cls[s] != wanted:
+            continue
+        stack, pts = [s], []
+        seen[s] = 1
+        while stack:
+            p = stack.pop()
+            pts.append((p % w, p // w))
+            x, y = p % w, p // w
+            for q in ((p - 1) if x > 0 else -1, (p + 1) if x < w - 1 else -1, p - w if y > 0 else -1, p + w if y < h - 1 else -1):
+                if q >= 0 and not seen[q] and cls[q] == wanted:
+                    seen[q] = 1
+                    stack.append(q)
+        out.append(pts)
+    return out
+
+
+def _min_rect(pts):
+    """Minimum-area rotated rectangle by angle scan -> (corners[(x,y)x4], long, short, centre, long-axis unit vector)."""
+    best = None
+    for deg in range(0, 90, 3):
+        a = math.radians(deg)
+        ca, sa = math.cos(a), math.sin(a)
+        us = [x * ca + y * sa for x, y in pts]
+        vs = [-x * sa + y * ca for x, y in pts]
+        u0, u1, v0, v1 = min(us), max(us) + 1, min(vs), max(vs) + 1
+        area = (u1 - u0) * (v1 - v0)
+        if best is None or area < best[0]:
+            best = (area, ca, sa, u0, u1, v0, v1)
+    _, ca, sa, u0, u1, v0, v1 = best
+    corners = [(u * ca - v * sa, u * sa + v * ca) for u, v in ((u0, v0), (u1, v0), (u1, v1), (u0, v1))]
+    lu, lv = u1 - u0, v1 - v0
+    cu, cv = (u0 + u1) / 2, (v0 + v1) / 2
+    centre = (cu * ca - cv * sa, cu * sa + cv * ca)
+    axis = (ca, sa) if lu >= lv else (-sa, ca)
+    return corners, max(lu, lv), min(lu, lv), centre, axis
+
+
+def detect_satellite(rgb, w, h, stride, mask, m_per_px):
+    """Pixel analysis of an RGB image (bytes, `stride` bytes per row) outside `mask` (known OSM features).
+    -> {"buildings": [{"corners": [(x,y)x4], "area_m2", "height"}], "tracks": [{"pts": [(x,y),(x,y)], "length_m"}]}
+    Conservative: only compact roof rectangles (25-600 m2, >= 3 m sides, fill >= 0.72) and long thin earth strips."""
+    cls = bytearray(w * h)
+    codes = {"roof": 1, "soil": 2}
+    for y in range(h):
+        base = y * stride
+        for x in range(w):
+            if mask[y * w + x]:
+                continue
+            c = sat_pixel_class(rgb[base + 3 * x], rgb[base + 3 * x + 1], rgb[base + 3 * x + 2])
+            if c:
+                cls[y * w + x] = codes[c]
+    px_m2 = m_per_px * m_per_px
+    out = {"buildings": [], "tracks": []}
+    for pts in _components(cls, w, h, 1):
+        area = len(pts) * px_m2
+        if not 25.0 <= area <= 600.0 or len(out["buildings"]) >= SAT_MAX_BUILDINGS:
+            continue
+        corners, lg, sh, _c, _a = _min_rect(pts)
+        lg, sh = lg * m_per_px, sh * m_per_px
+        if sh >= 3.0 and lg / sh <= 4.5 and len(pts) * px_m2 / (lg * sh) >= 0.72:
+            out["buildings"].append({"corners": corners, "area_m2": round(area, 1),
+                                     "height": round(4.0 + 2.0 * min(1.0, area / 200.0), 1)})  # low estimate 4..6 m
+    for pts in _components(cls, w, h, 2):
+        if len(pts) * px_m2 < 15.0 or len(out["tracks"]) >= SAT_MAX_TRACKS:
+            continue
+        _k, lg, sh, c, ax = _min_rect(pts)
+        lg, sh = lg * m_per_px, sh * m_per_px
+        if lg >= 12.0 and sh <= 6.0 and lg / max(sh, 0.5) >= 4.0:
+            half = lg / m_per_px / 2.0
+            out["tracks"].append({"pts": [(c[0] - ax[0] * half, c[1] - ax[1] * half), (c[0] + ax[0] * half, c[1] + ax[1] * half)],
+                                  "length_m": round(lg, 1)})
+    return out
+
+
+def lonlat_to_merc(lon, lat):
+    r = 6378137.0
+    return r * math.radians(lon), r * math.log(math.tan(math.pi / 4.0 + math.radians(lat) / 2.0))

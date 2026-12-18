@@ -65,6 +65,8 @@ blds = [{"id": "b%d" % i, "height": 9.0, "base_z": 0.0, "skirt_depth": 1.5, "rin
          "height_src": "OSM_REAL", "roof_shape": shape}
         for i, (cx, cy, ang, shape) in enumerate([(-150, 20, 0.2, "flat"), (-90, -120, 1.0, "gabled"), (30, -40, 0.0, "flat"),
                                                   (150, 100, 0.6, "hipped"), (-40, 150, 0.4, "flat"), (200, -60, 0.9, "flat")])]
+blds.append({"id": "sat", "height": 5.0, "base_z": 0.0, "skirt_depth": 0.0, "rings": [rect(-200, -150, 9, 7, 0.3)],
+             "height_src": "SAT_DETECTED", "shape_src": "SAT_DETECTED", "roof_shape": "flat"})  # satellite estimate, 5 m
 parks = [feat("park", [rect(60, 60, 120, 90, 0.3), rect(60, 60, 30, 20, 0.3)[::-1]], "park", 0.25),
          feat("curb", [rect(60, 60, 120, 0.4, 0.3)], "curb", 0.35)]
 layers = [layer("Bld", "building", blds), layer("Rd", "road", roads), layer("Pk", "green", parks)]
@@ -141,9 +143,9 @@ for b in blds:
     gmax, gmin = max(gs), min(gs)
     under = min(c.z - ground(c.x, c.y) for c in pts)  # BVH ray: lowest building vertex vs terrain surface
     top, low = max(c.z for c in pts), min(c.z for c in pts)
-    ok = under >= -1e-3 and abs(low - gmin) < 0.06 and abs(top - (gmax + 9.0)) < 0.08
+    ok = under >= -1e-3 and abs(low - gmin) < 0.06 and abs(top - (gmax + b["height"])) < 0.08
     buried += 0 if ok else 1
-    print("  %s ground %.2f..%.2f lowest %.3f (underground %.4f) roof %.2f (= max + 9 = %.2f) %s" % (b["id"], gmin, gmax, low, under, top, gmax + 9, "ok" if ok else "BAD"))
+    print("  %s ground %.2f..%.2f lowest %.3f (underground %.4f) roof %.2f (= max + %.0f = %.2f) %s" % (b["id"], gmin, gmax, low, under, top, b["height"], gmax + b["height"], "ok" if ok else "BAD"))
 check(buried == 0, "0 buried buildings, 0 plinth, roof = max terrain + height (BVH raycast)")
 print("RESULT", "FAIL" if fails else "OK")
 sys.exit(1 if fails else 0)

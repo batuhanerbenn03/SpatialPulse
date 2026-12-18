@@ -251,5 +251,68 @@ class V35LayerRuleTests(unittest.TestCase):
         self.assertTrue(ok(None, False, 3.0))    # no zones in this batch: only exclusions apply
 
 
+class V42MetricAndSatelliteTests(unittest.TestCase):
+    def test_izmir_is_projected_in_metric_utm_zone_35(self):
+        self.assertEqual(fetchers.utm_epsg(38.4317, 27.1362), 32635)
+        self.assertEqual(fetchers.utm_epsg(-33.9, 18.4), 32734)
+        self.assertAlmostEqual(fetchers.mercator_scale(38.4317), 1.2766, places=3)  # Web Mercator overstates lengths 27.7 % (real is 21.7 % shorter)
+        e, n, zone = fetchers.lonlat_to_utm(27.1362, 38.4317)
+        self.assertEqual(zone, 35)
+        e2, n2, _z = fetchers.lonlat_to_utm(27.1362 + 100 / (111320 * math.cos(math.radians(38.4317))), 38.4317)
+        self.assertAlmostEqual(math.hypot(e2 - e, n2 - n), 100.0, delta=0.5)  # 100 real metres stay 100 m in UTM
+        mx1, _ = fetchers.lonlat_to_merc(27.1362, 38.4317)
+        mx2, _ = fetchers.lonlat_to_merc(27.1362 + 100 / (111320 * math.cos(math.radians(38.4317))), 38.4317)
+        self.assertAlmostEqual(mx2 - mx1, 100.0 * fetchers.mercator_scale(38.4317), delta=0.5)  # ...but 127.6 in 3857
+
+    def test_vehicle_roads_never_narrower_than_2_5_m(self):
+        self.assertEqual(fetchers.MIN_ROAD_WIDTH, 2.5)
+        self.assertEqual(fetchers.road_width("service", 2.0), 2.5)
+        self.assertEqual(fetchers.road_width("residential", 1.0), 6.0)
+        self.assertEqual(fetchers.road_width("path"), 2.0)  # walkway classes keep 2.0
+
+    @staticmethod
+    def _image():
+        W = H = 300
+        img = bytearray([90, 130, 60] * (W * H))  # vegetation
+
+        def put(x, y, c):
+            img[3 * (y * W + x):3 * (y * W + x) + 3] = bytes(c)
+        a = math.radians(25)
+        for u in range(-9, 10):  # terracotta roof 19 x 13 px, rotated 25 deg
+            for v in range(-6, 7):
+                put(int(100 + u * math.cos(a) - v * math.sin(a)), int(100 + u * math.sin(a) + v * math.cos(a)), (170, 95, 70))
+        for x in range(150, 290):  # tan earth track 140 x 3 px
+            for y in range(200, 203):
+                put(x, y, (175, 155, 140))
+        for x in range(200, 215):  # a roof that OSM already has
+            for y in range(40, 50):
+                put(x, y, (170, 95, 70))
+        for x in range(30, 34):  # tiny 4 x 4 patch: far too small for a building
+            for y in range(250, 254):
+                put(x, y, (170, 95, 70))
+        return bytes(img), W, H
+
+    def test_satellite_detection_finds_new_roof_and_track_but_not_osm_or_noise(self):
+        rgb, W, H = self._image()
+        mask = fetchers.rasterize_mask(W, H, polys=[[[(195, 35), (220, 35), (220, 55), (195, 55)]]], grow=2)
+        self.assertEqual(mask[45 * W + 205], 1)
+        self.assertEqual(mask[100 * W + 100], 0)
+        r = fetchers.detect_satellite(rgb, W, H, W * 3, mask, 1.0)
+        self.assertEqual(len(r["buildings"]), 1)  # the OSM-masked roof and the 4 px speck are ignored
+        b = r["buildings"][0]
+        self.assertTrue(200 < b["area_m2"] < 260 and 4.0 <= b["height"] <= 6.0)
+        cx = sum(c[0] for c in b["corners"]) / 4
+        cy = sum(c[1] for c in b["corners"]) / 4
+        self.assertTrue(abs(cx - 100) < 3 and abs(cy - 100) < 3)
+        self.assertEqual(len(r["tracks"]), 1)
+        self.assertTrue(130 < r["tracks"][0]["length_m"] < 150)
+        r2 = fetchers.detect_satellite(rgb, W, H, W * 3, bytearray(W * H), 1.0)  # without the mask the OSM roof is found too
+        self.assertEqual(len(r2["buildings"]), 2)
+
+    def test_satellite_source_is_a_known_height_source(self):
+        self.assertIn("SAT_DETECTED", fetchers.HEIGHT_SRC)
+        self.assertEqual(fetchers.clamp_height(5.0, "SAT_DETECTED"), 5.0)
+
+
 if __name__ == "__main__":
     unittest.main()

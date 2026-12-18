@@ -2,7 +2,7 @@
 bl_info = {
     "name": "SpatialPulse - QGIS Live Bridge",
     "author": "SpatialPulse Contributors",
-    "version": (4, 1, 0),
+    "version": (4, 2, 0),
     "blender": (5, 3, 0),
     "location": "3D Viewport > N-Panel > SpatialPulse",
     "description": "QGIS to Blender bridge: buildings, roofs, facades, roads, trees, water, DEM terrain, D5 PBR materials, "
@@ -40,8 +40,9 @@ MAX_FACADE_BUILDINGS, MAX_LABELS = 300, 250
 VERIFY_MATS = ("D5_Wall_Plaster", "D5_Wall_Brick", "D5_Roof_Tiles", "D5_Roof_Concrete")
 SRC_COLORS = {"USER_VERIFIED": (0.02, 0.30, 0.08, 1.0), "OSM_REAL": (0.45, 0.85, 0.30, 1.0),
               "SAT_GHSL_DSM": (0.10, 0.35, 0.95, 1.0), "URBAN_EST": (1.0, 0.50, 0.05, 1.0),
-              "DEFAULT_6M": (0.5, 0.5, 0.5, 1.0), "MANUAL": (0.5, 0.5, 0.5, 1.0)}
-LEGEND = ("USER_VERIFIED", "OSM_REAL", "SAT_GHSL_DSM", "URBAN_EST", "DEFAULT_6M")
+              "DEFAULT_6M": (0.5, 0.5, 0.5, 1.0), "MANUAL": (0.5, 0.5, 0.5, 1.0),
+              "SAT_DETECTED": (0.90, 0.10, 0.80, 1.0)}
+LEGEND = ("USER_VERIFIED", "OSM_REAL", "SAT_GHSL_DSM", "URBAN_EST", "DEFAULT_6M", "SAT_DETECTED")
 
 # building / road material slots (material_index)
 BLD_MATS = ("D5_Wall_Plaster", "D5_Wall_Brick", "D5_Roof_Tiles", "D5_Roof_Concrete", "D5_Window_Glass",
@@ -77,6 +78,7 @@ _T = {
     "leg1": ("Açık yeşil: OSM_REAL (OSM yükseklik/kat)", "Light green: OSM_REAL (OSM height/levels)"),
     "leg2": ("Mavi: SAT_GHSL_DSM (DSM/GHSL rasteri)", "Blue: SAT_GHSL_DSM (DSM/GHSL raster)"),
     "leg3": ("Turuncu: URBAN_EST (kentsel tahmin)", "Orange: URBAN_EST (urban estimate)"),
+    "leg5": ("Mor: SAT_DETECTED (uydudan tahmin, OSM değil)", "Magenta: SAT_DETECTED (satellite estimate, not OSM)"),
     "leg4": ("Gri: DEFAULT_6M / MANUAL", "Grey: DEFAULT_6M / MANUAL"),
     "glbok": ("GLB kaydedildi (%d nesne): %s", "GLB saved (%d objects): %s"),
 }

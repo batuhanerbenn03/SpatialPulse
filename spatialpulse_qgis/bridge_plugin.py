@@ -91,9 +91,7 @@ def atomic_write_json(path, data):
 
 
 def utm_crs_for(lat, lon):
-    zone = int((lon + 180.0) // 6.0) + 1
-    zone = max(1, min(60, zone))
-    return QgsCoordinateReferenceSystem("EPSG:%d" % ((32600 if lat >= 0 else 32700) + zone))
+    return QgsCoordinateReferenceSystem("EPSG:%d" % fetchers.utm_epsg(lat, lon))  # local metric zone (Izmir: 32635)
 
 
 def _ring(pts, ax, ay):
@@ -210,6 +208,12 @@ class FetchDialog(QDialog):
         self.tiles_combo = QComboBox()
         self.tiles_combo.addItems(["OSM Harita / OSM Map (varsayılan)", "Esri World Imagery (Uydu / Satellite)"])
         lay.addWidget(self.tiles_combo)
+        self.sat_cb = QCheckBox("Eksik bina/yolları uydudan tamamla (Tahmini) / Complete missing buildings & tracks (estimate)")
+        self.sat_cb.setChecked(False)
+        self.sat_cb.setEnabled(False)  # only meaningful with Esri imagery
+        self.tiles_combo.currentIndexChanged.connect(self._sync_sat)
+        self.boxes["basemap"].toggled.connect(self._sync_sat)
+        lay.addWidget(self.sat_cb)
         lay.addWidget(QLabel("Yükseklik Modu / Height Source"))
         self.combo = QComboBox()
         self.combo.addItems(["Otomatik Uydu (GHSL/DSM) + Kentsel Analiz (Önerilen)",
@@ -229,6 +233,15 @@ class FetchDialog(QDialog):
 
     def selected(self):
         return [k for k, cb in self.boxes.items() if cb.isChecked()]
+
+    def _sync_sat(self, *_):
+        ok = self.tiles_combo.currentIndex() == 1 and self.boxes["basemap"].isChecked()
+        self.sat_cb.setEnabled(ok)
+        if not ok:
+            self.sat_cb.setChecked(False)
+
+    def sat_enabled(self):
+        return self.sat_cb.isChecked() and self.sat_cb.isEnabled()
 
     def tile_source(self):
         return "esri" if self.tiles_combo.currentIndex() == 1 else "osm"
@@ -292,13 +305,78 @@ def _singles(g):
     return out
 
 
+def _stitch(tiles):
+    """(z, x0, y0, x1, y1, {(x, y): bytes}) -> (QImage mosaic, (left, bottom, right, top) in EPSG:3857 metres)."""
+    z, x0, y0, x1, y1, data = tiles
+    left, top = fetchers.tile_bounds_merc(x0, y0, z)[0], fetchers.tile_bounds_merc(x0, y0, z)[3]
+    right, bottom = fetchers.tile_bounds_merc(x1, y1, z)[2], fetchers.tile_bounds_merc(x1, y1, z)[1]
+    mosaic = QImage((x1 - x0 + 1) * 256, (y1 - y0 + 1) * 256, QImage.Format.Format_ARGB32)
+    mosaic.fill(QColor(235, 235, 232))
+    pnt = QPainter(mosaic)
+    try:
+        for (x, y), raw in data.items():
+            tile = QImage.fromData(raw)
+            if not tile.isNull():
+                pnt.drawImage((x - x0) * 256, (y - y0) * 256, tile)
+    finally:
+        pnt.end()
+    return mosaic, (left, bottom, right, top)
+
+
+def _sat_complete(tiles, bbox, osm):
+    """Esri imagery -> estimated buildings/tracks NOT in OSM (shape_src = height_src = SAT_DETECTED). Pure pixel analysis
+    (fetchers.detect_satellite) on a QImage RGB buffer; runs in the download task, touches no QGIS project objects."""
+    mosaic, (left, bottom, right, top) = _stitch(tiles)
+    w_, s_, e_, n_ = bbox
+    (mx0, my0), (mx1, my1) = fetchers.lonlat_to_merc(w_, s_), fetchers.lonlat_to_merc(e_, n_)
+    cl, cr, cb, ct = max(left, mx0), min(right, mx1), max(bottom, my0), min(top, my1)
+    if cr - cl < 20 or ct - cb < 20:
+        return {"buildings": [], "roads": []}
+    W, H = mosaic.width(), mosaic.height()
+    img = mosaic.copy(QRect(int((cl - left) / (right - left) * W), int((top - ct) / (top - bottom) * H),
+                            int((cr - cl) / (right - left) * W), int((ct - cb) / (top - bottom) * H)))
+    if max(img.width(), img.height()) > 640:
+        img = img.scaled(640, 640, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    img = img.convertToFormat(QImage.Format.Format_RGB888)
+    w, h, stride = img.width(), img.height(), img.bytesPerLine()
+    bits = img.constBits()
+    try:
+        rgb = bytes(bits.asstring(img.sizeInBytes()))
+    except AttributeError:  # pragma: no cover (Qt6 memoryview)
+        rgb = bytes(bits)
+    m_px = (cr - cl) / w * math.cos(math.radians((s_ + n_) / 2.0))
+
+    def to_px(lon, lat):
+        mx, my = fetchers.lonlat_to_merc(lon, lat)
+        return (mx - cl) / (cr - cl) * w, (ct - my) / (ct - cb) * h
+    polys = [[[to_px(*p) for p in ring] for ring in it["coords"]] for it in (osm or {}).get("buildings", [])
+             if it["gtype"] == "Polygon"]
+    lines = [([to_px(*p) for p in it["coords"]],
+              (fetchers.road_width((it["props"].get("highway") or "residential").lower()) / 2.0 + 1.5) / m_px)
+             for it in (osm or {}).get("roads", []) if it["gtype"] == "LineString"]
+    mask = fetchers.rasterize_mask(w, h, polys, lines, grow=max(1, int(round(1.5 / m_px))))
+    found = fetchers.detect_satellite(rgb, w, h, stride, mask, m_px)
+
+    def ll(pt):
+        return fetchers.merc_to_lonlat(cl + pt[0] / w * (cr - cl), ct - pt[1] / h * (ct - cb))
+    bprops = {"building_levels": None, "roof_shape": None, "roof_height": None, "material": None, "name": None,
+              "building": "yes", "is_part": 0, "height_src": "SAT_DETECTED", "shape_src": "SAT_DETECTED"}
+    rprops = {"highway": "track", "lanes": None, "width": None, "oneway": None, "name": None, "surface": "ground",
+              "tunnel": None}
+    return {"buildings": [{"gtype": "Polygon", "coords": [[ll(c) for c in b["corners"]]],
+                           "props": dict(bprops, height=b["height"])} for b in found["buildings"]],
+            "roads": [{"gtype": "LineString", "coords": [ll(p) for p in t["pts"]], "props": dict(rprops)}
+                      for t in found["tracks"]]}
+
+
 class _FetchTask(QgsTask):
     """Background download (stdlib only, no QGIS objects touched): Overpass + parse + Terrarium DEM GeoTIFF."""
 
-    def __init__(self, bbox, kinds, want_dem, need_roads, on_done, want_tiles=False, tile_source="osm"):
+    def __init__(self, bbox, kinds, want_dem, need_roads, on_done, want_tiles=False, tile_source="osm", want_sat=False):
         super().__init__("SpatialPulse: OSM + DEM", getattr(QgsTask, "Flag", QgsTask).CanCancel)
         self.bbox, self.kinds, self.want_dem, self.need_roads, self.on_done = bbox, kinds, want_dem, need_roads, on_done
-        self.want_tiles, self.tiles, self.tile_source = want_tiles, None, tile_source
+        self.want_tiles, self.tiles, self.tile_source = want_tiles or want_sat, None, tile_source
+        self.want_sat, self.sat = want_sat, None
         self.osm, self.roads_est, self.dem_pack, self.errors, self.cancelled = None, [], None, [], False
         self._n = 0
 
@@ -331,6 +409,11 @@ class _FetchTask(QgsTask):
                     self.tiles = fetchers.fetch_osm_tiles(self.bbox, progress=self._tick, source=self.tile_source)
                 except fetchers.FetchError as exc:
                     self.errors.append("Basemap download failed: %s" % exc)
+                if self.want_sat and self.tiles:
+                    try:
+                        self.sat = _sat_complete(self.tiles, self.bbox, self.osm)
+                    except Exception as exc:
+                        self.errors.append("Satellite completion failed: %s" % exc)
             return True
         except _Cancelled:
             self.cancelled = True
@@ -653,7 +736,7 @@ class SpatialPulsePlugin:
             return False
         fetchers.NOTES.clear()
         need_roads = "buildings" in kinds and "roads" not in kinds and mode == 1  # road classes for the urban estimate
-        task = _FetchTask(bbox, kinds, "dem" in want, need_roads, want_tiles="basemap" in want, tile_source=dlg.tile_source(), on_done=
+        task = _FetchTask(bbox, kinds, "dem" in want, need_roads, want_tiles="basemap" in want, tile_source=dlg.tile_source(), want_sat=dlg.sat_enabled(), on_done=
                           lambda ok, t=None: self._fetch_done(self._task, ok, bbox, kinds, mode, floors))
         self._task = task
         self._msg("Downloading in background (see QGIS task manager) / Arka planda indiriliyor...")
@@ -692,6 +775,13 @@ class SpatialPulsePlugin:
                             made.append((self._make_layer(k, "LineString", "SP_Waterways", lines), k))
                     if items:
                         made.append((self._make_layer(k, gt[k], names[k], items), k))
+                if task.sat:  # estimated, clearly separated from OSM: own layers, height_src/shape_src = SAT_DETECTED
+                    if task.sat["buildings"]:
+                        made.append((self._make_layer("buildings", "Polygon", "SP_Buildings_SAT", task.sat["buildings"]), "buildings"))
+                    if task.sat["roads"]:
+                        made.append((self._make_layer("roads", "LineString", "SP_Roads_SAT", task.sat["roads"]), "roads"))
+                    self._msg("Satellite estimate (SAT_DETECTED): %d buildings, %d tracks - verify before use."
+                              % (len(task.sat["buildings"]), len(task.sat["roads"])), Qgis.MessageLevel.Warning)
                 for lyr, k in made:
                     self._add_layer(lyr, k)
                 self.fetch_bbox = bbox
@@ -975,15 +1065,18 @@ class SpatialPulsePlugin:
                 infos.append((qg, pts, width, hw in MAJOR, ow, hw, bufq))
                 for p in pts:
                     vkeys.setdefault((round(p.x() * 2), round(p.y() * 2)), set()).add(n)
-        asph = _unary(asphalt)
+        bld = self._geo.get("bld")  # building footprints (UTM): roads/sidewalks never enter them
+        asph = self._clear_buildings(_unary(asphalt), bld)
         self._emit_geom(out, "asph", asph, fetchers.Z_OFF["asphalt"], 0.0, dem, ax, ay, True, skirt=0.4, kind="asphalt", follow=True)
         sw = _unary(side)
         if sw is not None and asph is not None:
             sw = sw.difference(asph)
+        sw = self._clear_buildings(sw, bld)
         self._emit_geom(out, "walk", sw, fetchers.Z_OFF["sidewalk"], 0.0, dem, ax, ay, True, skirt=0.4, kind="sidewalk", follow=True)
         bk = _unary(bike)
         if bk is not None and asph is not None:
             bk = bk.difference(asph)
+        bk = self._clear_buildings(bk, bld)
         self._emit_geom(out, "bike", bk, fetchers.Z_OFF["bike"], 0.0, dem, ax, ay, True, skirt=0.4, kind="bike", follow=True)
         self._geo.update(asph=asph, walk=_unary([g for g in (sw, bk) if g is not None]))
         medians = []
@@ -1017,6 +1110,8 @@ class SpatialPulsePlugin:
                         continue  # bend inside the block: no crosswalk
                     ux, uy = (pc.x() - pa.x()) / (l1 + l2), (pc.y() - pa.y()) / (l1 + l2)
                     lane = _buf(qg, width / 2.0 - 0.3)
+                    if bld is not None:
+                        lane = lane.difference(bld)  # a building in the way: stripes get too small -> no crossing
                     stripes = []
                     for k, off in enumerate(fetchers.zebra_offsets(width)):
                         rp = _rect_poly(pb.x() - uy * off, pb.y() + ux * off, ux, uy, fetchers.ZEBRA_LEN / 2.0,
@@ -1046,6 +1141,7 @@ class SpatialPulsePlugin:
                     cuts = _unary([QgsGeometry.fromPointXY(j).buffer(width / 2.0 + 6.0, 8) for j in jn])
                     if cuts is not None:
                         med = med.difference(cuts)
+                    med = self._clear_buildings(med, bld, sliver=1.0)
                     medians.append(med)
                     self._emit_geom(out, "med%d" % n, med, fetchers.Z_OFF["median"], 0.0, dem, ax, ay, False, skirt=0.4, kind="median", follow=True)
                 except Exception:
@@ -1058,7 +1154,7 @@ class SpatialPulsePlugin:
                         d += 9.0
                         continue
                     a, b = ga.asPoint(), gb.asPoint()
-                    if not near_j(a, width / 2.0 + 4.0) and not any(z0 - 2.0 <= d <= z1 + 2.0 for z0, z1 in zblocks.get(n, ())):
+                    if not near_j(a, width / 2.0 + 4.0) and not (bld is not None and bld.contains(ga)) and not any(z0 - 2.0 <= d <= z1 + 2.0 for z0, z1 in zblocks.get(n, ())):
                         dx, dy = b.x() - a.x(), b.y() - a.y()
                         ln = math.hypot(dx, dy) or 1.0
                         self._emit(out, "dash%d_%d" % (n, dashes),
@@ -1084,6 +1180,41 @@ class SpatialPulsePlugin:
         if lamps:
             out.append({"id": "lamps", "kind": "lamp", "height": 0.0, "base_z": 0.0, "skirt_depth": 0.0,
                         "rings": [], "points": lamps})
+
+    @staticmethod
+    def _clear_buildings(g, bld, sliver=fetchers.MIN_ROAD_WIDTH * 2.0):
+        """g minus building footprints; leftover slivers (< 2 x min_road_width m2) hugging a building are dropped."""
+        if g is None or g.isNull() or g.isEmpty() or bld is None:
+            return g
+        c = g.difference(bld)
+        if c is None or c.isNull() or c.isEmpty():
+            return c
+        keep = []
+        for poly in _polygons(c):
+            pg = QgsGeometry.fromPolygonXY(poly)
+            if pg.area() < sliver and pg.distance(bld) < 0.5:
+                continue
+            keep.append(pg)
+        return _unary(keep)
+
+    def _project_buildings(self, utm, rect):
+        """Building footprints already in the project (SP_Buildings* / sp_kind=buildings) in UTM, for road-only sends."""
+        geoms, proj = [], QgsProject.instance()
+        for lyr in proj.mapLayers().values():
+            if not isinstance(lyr, QgsVectorLayer) or lyr.geometryType() != Qgis.GeometryType.Polygon:
+                continue
+            if lyr.customProperty("sp_kind") != "buildings" and not lyr.name().startswith("SP_Buildings"):
+                continue
+            xf = QgsCoordinateTransform(lyr.crs() if lyr.crs().isValid() else proj.crs(), utm, proj)
+            for f in lyr.getFeatures():
+                try:
+                    g = QgsGeometry(f.geometry())
+                    g.transform(xf)
+                    if g.boundingBox().intersects(rect):
+                        geoms.append(g.makeValid())
+                except Exception:
+                    continue
+        return _unary(geoms)
 
     @staticmethod
     def _leaving(pts, key):
@@ -1198,6 +1329,8 @@ class SpatialPulsePlugin:
         if self.utm is None:
             self.utm = utm_crs_for(centres[0].y(), centres[0].x())
         utm = self.utm
+        if utm.isGeographic() or utm.mapUnits() != Qgis.DistanceUnit.Meters:
+            raise RuntimeError("SpatialPulse works in metric UTM only (got %s)" % utm.authid())  # never degrees / Web Mercator
 
         self._geo = {}
         self._clip = None
@@ -1208,6 +1341,13 @@ class SpatialPulsePlugin:
         rank = {"building": 0, "road": 1, "green": 2, "water": 3, "tree": 4}  # zones first: parks/lamps/trees need them
         preps.sort(key=lambda p: rank.get(p["category"], 3))
         bg = _unary([it["g"] for p in preps if p["category"] == "building" for it in p["items"]])
+        if bg is None:
+            rb = [p["bbox"] for p in preps if p["category"] == "road"]
+            if rb:  # roads sent without their buildings: still keep them out of the project's footprints
+                rr = QgsRectangle(rb[0])
+                for r_ in rb[1:]:
+                    rr.combineExtentWith(r_)
+                bg = self._project_buildings(utm, rr)
         if bg is not None:
             self._geo["bld"], self._geo["bld_buf"] = bg, bg.buffer(fetchers.FURNITURE_BUILDING_GAP, 4)
         if not preps:
@@ -1303,20 +1443,8 @@ class SpatialPulsePlugin:
 
     def _render_tiles(self, extent, utm):
         """Stitch the downloaded OSM tiles and crop them to the exported extent (UV-mapped on the terrain)."""
-        z, x0, y0, x1, y1, data = self.tiles
-        left, top = fetchers.tile_bounds_merc(x0, y0, z)[0], fetchers.tile_bounds_merc(x0, y0, z)[3]
-        right, bottom = fetchers.tile_bounds_merc(x1, y1, z)[2], fetchers.tile_bounds_merc(x1, y1, z)[1]
-        W, H = (x1 - x0 + 1) * 256, (y1 - y0 + 1) * 256
-        mosaic = QImage(W, H, QImage.Format.Format_ARGB32)
-        mosaic.fill(QColor(235, 235, 232))
-        pnt = QPainter(mosaic)
-        try:
-            for (x, y), raw in data.items():
-                tile = QImage.fromData(raw)
-                if not tile.isNull():
-                    pnt.drawImage((x - x0) * 256, (y - y0) * 256, tile)
-        finally:
-            pnt.end()
+        mosaic, (left, bottom, right, top) = _stitch(self.tiles)
+        W, H = mosaic.width(), mosaic.height()
         mb = QgsCoordinateTransform(utm, QgsCoordinateReferenceSystem("EPSG:3857"),
                                     QgsProject.instance()).transformBoundingBox(extent)
         px = lambda mx: (mx - left) / (right - left) * W
