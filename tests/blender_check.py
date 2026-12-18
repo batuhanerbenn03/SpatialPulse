@@ -237,7 +237,86 @@ for terrain_on in (True, False):
     except Exception as exc:
         ok, log = False, [("EXC", repr(exc))]
     labels = [t for n_, t in log if n_ == "label" and t]
-    check(ok and any(str(t).startswith("v5.0.0 | DEM: " + ("OK" if terrain_on else "--")) for t in labels) and len(log) > 25,
+    check(ok and any(str(t).startswith("v5.0.2 | DEM: " + ("OK" if terrain_on else "--")) for t in labels) and len(log) > 25,
           "panel draw() complete, terrain=%s (%d widget calls)" % (terrain_on, len(log)))
+
+# ---- concave (L / U shaped) buildings x every roof type x {no terrain, flat terrain, hill}: the roof must stay a clean
+# +Z surface (no tear, fold-over, self-intersection, hole or spill past the footprint)
+L_SHAPE = [(0, 0), (14, 0), (14, 5), (5, 5), (5, 14), (0, 14)]
+U_SHAPE = [(0, 0), (16, 0), (16, 14), (11, 14), (11, 5), (5, 5), (5, 14), (0, 14)]
+L_THIN = [(0, 0), (14, 0), (14, 1.6), (1.6, 1.6), (1.6, 14), (0, 14)]  # arms too thin for a terrace
+
+
+def _poly_area(pts):
+    return sum(a[0] * b[1] - b[0] * a[1] for a, b in zip(pts, pts[1:] + pts[:1])) / 2.0
+
+
+def _cross_proper(p1, p2, p3, p4):
+    d = lambda a, b, c: (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+    return d(p3, p4, p1) * d(p3, p4, p2) < -1e-9 and d(p1, p2, p3) * d(p1, p2, p4) < -1e-9
+
+
+def concave_roof_report(ob, shape, ox, oy):
+    """Roof = every face looking up (the mass is open at the bottom, walls are vertical)."""
+    me = ob.data
+    mx, my = max(x for x, _ in shape), max(y for _, y in shape)
+    inside = lambda v: ox - 0.01 <= v.x <= ox + mx + 0.01 and oy - 0.01 <= v.y <= oy + my + 0.01
+    rep = {"down": 0, "spill": 0, "selfx": 0, "area": 0.0, "up": 0}
+    for p in me.polygons:
+        vs = [me.vertices[i].co for i in p.vertices]
+        if not all(inside(v) for v in vs):
+            continue
+        if p.normal.z < -0.05:
+            rep["down"] += 1
+        if p.normal.z > 0.05:
+            rep["up"] += 1
+            pts = [(v.x - ox, v.y - oy) for v in vs]
+            rep["area"] += abs(_poly_area(pts))
+            n = len(pts)
+            rep["selfx"] += sum(1 for a in range(n) for b in range(a + 2, n) if not (a == 0 and b == n - 1)
+                                and _cross_proper(pts[a], pts[(a + 1) % n], pts[b], pts[(b + 1) % n]))
+    ring = [tuple(q) for q in shape]
+    for v in me.vertices:
+        if inside(v.co) and p_is_roof(v, me):
+            q = (v.co.x - ox, v.co.y - oy)
+            if not sp._pip(q[0], q[1], ring) and min(sp._seg_dist(q[0], q[1], a, b) for a, b in zip(ring, ring[1:] + ring[:1])) > 1e-3:
+                rep["spill"] += 1
+    return rep
+
+
+def p_is_roof(v, me):
+    return True  # every vertex of the building mesh in the footprint box must lie inside the footprint outline
+
+
+ROOFS = ("flat", "gabled", "hipped", "skillion")
+for mode, terr in (("no terrain", None), ("flat terrain", [50.0] * (cols * rows)), ("hill", z)):
+    feats, meta_pos = [], []
+    for si, (n, sh) in enumerate((("L", L_SHAPE), ("U", U_SHAPE), ("Lthin", L_THIN))):
+        for ri, roof in enumerate(ROOFS):
+            ox, oy = -8 + si * 20, -50 + ri * 24
+            feats.append(poly("c%s%s" % (n, roof), [[[x + ox, y + oy] for x, y in sh]], height=9.0, base_z=0.0, skirt=0.0,
+                              height_src="OSM_REAL", roof_shape=roof))
+            meta_pos.append((n, sh, roof, ox, oy))
+    cdata = {"meta": dict(layers[0]["meta"], has_terrain=terr is not None), "features": [],
+             "layers": [layer("Cc", "building", feats)]}
+    cdata["layers"][0]["meta"].update(cdata["meta"], layer_uid="Cc", sanitized_name="Cc", geom_category="building")
+    if terr is not None:
+        cdata["terrain"] = dict(data["terrain"], z_grid=terr)
+    json.dump(cdata, open(sp.BRIDGE_JSON, "w"))
+    assert sp.do_import()
+    cob = [o for o in bpy.data.objects if o.get("sp_layer", "").startswith("SP_Cc")][0]
+    bad = []
+    for n, sh, roof, ox, oy in meta_pos:
+        r = concave_roof_report(cob, sh, ox, oy)
+        area = abs(_poly_area(sh))
+        # roof-plane area seen from above must equal the footprint: any tear = gap, any fold-over = overlap
+        if not (r["down"] == 0 and r["spill"] == 0 and r["selfx"] == 0 and r["up"] >= 1 and abs(r["area"] - area) < 0.02 * area):
+            bad.append("%s-%s down%d spill%d selfx%d area %.1f/%.1f" % (n, roof, r["down"], r["spill"], r["selfx"], r["area"], area))
+    if mode == "flat terrain":  # fallback keeps the real overall height: flat roof at the former ridge level
+        tops = {(n, roof): max(v.co.z for v in cob.data.vertices if ox - 0.01 <= v.co.x <= ox + max(x for x, _ in sh) + 0.01
+                               and oy - 0.01 <= v.co.y <= oy + max(y for _, y in sh) + 0.01) for n, sh, roof, ox, oy in meta_pos}
+        check(all(abs(tops[(n, r)] - 59.0) < 1e-3 for n in ("L", "U") for r in ("gabled", "hipped")),
+              "concave pitched roofs fall back to a flat roof at ridge level (top %s)" % {k: round(v, 3) for k, v in tops.items() if k[1] in ("gabled", "hipped")})
+    check(not bad, "%s: 12 concave L/U/thin-L roofs (flat/gabled/hipped/skillion) clean +Z surfaces %s" % (mode, bad))
 print("RESULT", "FAIL" if fails else "OK")
 sys.exit(1 if fails else 0)

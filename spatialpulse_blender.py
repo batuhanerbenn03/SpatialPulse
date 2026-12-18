@@ -2,7 +2,7 @@
 bl_info = {
     "name": "SpatialPulse - QGIS Live Bridge",
     "author": "SpatialPulse Contributors",
-    "version": (5, 0, 0),
+    "version": (5, 0, 2),
     "blender": (5, 3, 0),
     "location": "3D Viewport > N-Panel > SpatialPulse",
     "description": "QGIS to Blender bridge: buildings, roofs, facades, roads, trees, water, DEM terrain, D5 PBR materials, "
@@ -505,12 +505,53 @@ def _split_on_terrain(bm, zfn):
     bmesh.ops.triangulate(bm, faces=list(bm.faces))
 
 
+def _is_convex(ring):
+    n, sign = len(ring), 0
+    for i in range(n):
+        a, b, c = ring[i], ring[(i + 1) % n], ring[(i + 2) % n]
+        cr = (b[0] - a[0]) * (c[1] - b[1]) - (b[1] - a[1]) * (c[0] - b[0])
+        if abs(cr) < 1e-9:
+            continue
+        if sign and (cr > 0) != (sign > 0):
+            return False
+        sign = 1 if cr > 0 else -1
+    return True
+
+
+def _seg_gap(a, b, c, d):
+    """Distance between two segments (0 when they cross)."""
+    def cr(p, q, r):
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    if cr(a, b, c) * cr(a, b, d) < 0 and cr(c, d, a) * cr(c, d, b) < 0:
+        return 0.0
+    return min(_seg_dist(a[0], a[1], c, d), _seg_dist(b[0], b[1], c, d), _seg_dist(c[0], c[1], a, b), _seg_dist(d[0], d[1], a, b))
+
+
+def _terrace_ok(ring, t):
+    """Parapet inset is only safe when no two non-adjacent edges are closer than 2t (thin arms of L/U footprints would
+    make the inset ring self-intersect). Convex rings are decided by the bbox rule at the call site."""
+    n = len(ring)
+    for i in range(n):
+        for j in range(i + 2, n):
+            if i == 0 and j == n - 1:
+                continue
+            if _seg_gap(ring[i], ring[(i + 1) % n], ring[j], ring[(j + 1) % n]) < 2.0 * t + 0.05:
+                return False
+    return True
+
+
 def _build_poly(bm_main, rings, z0, total_h, ground_z=None, mat=0, roof=None, zfn=None, z_off=0.0, drape=None):
     """Isolated bmesh: triangle_fill -> drop courtyard triangles -> dissolve -> extrude (+roof) -> into bm_main.
     roof = (shape, roof_height, roof_material) or None (flat top gets the roof material too)."""
     rings = [r for r in (_clean_ring(r) for r in rings) if len(r) >= 3]
     if not rings:
         return
+    concave = len(rings[0]) > 3 and not _is_convex(rings[0])
+    if roof is not None and concave and roof[0] in ("gabled", "hipped"):
+        # the ridge/hip fan assumes a convex footprint: across an L/U re-entrant corner it tears and spills. Clean flat
+        # roof at the ridge level instead (same overall height), never a distorted pitched one.
+        total_h += roof[1]
+        roof = ("flat", 0.0, M_CONC)
     bm = bmesh.new()
     try:
         edges = []
@@ -601,7 +642,8 @@ def _build_poly(bm_main, rings, z0, total_h, ground_z=None, mat=0, roof=None, zf
             bmesh.ops.delete(bm, geom=top, context='FACES_ONLY')
         elif roof is not None and shape == "flat" and total_h > 0 and len(rings) == 1 and len(top) == 1:  # buildings only
             xs, ys = [p[0] for p in rings[0]], [p[1] for p in rings[0]]
-            if min(max(xs) - min(xs), max(ys) - min(ys)) > 3 * PARAPET_T + 1.0:  # real terrace: rim wall + sunken floor
+            if (min(max(xs) - min(xs), max(ys) - min(ys)) > 3 * PARAPET_T + 1.0
+                    and (not concave or _terrace_ok(rings[0], PARAPET_T))):  # real terrace: rim wall + sunken floor
                 top[0].normal_update()  # sink the floor against the face's own normal (orientation not guaranteed)
                 bmesh.ops.inset_region(bm, faces=top, thickness=PARAPET_T, depth=-PARAPET_H if top[0].normal.z > 0 else PARAPET_H, use_even_offset=True,
                                        use_boundary=True)
