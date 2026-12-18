@@ -13,17 +13,17 @@ import time
 from qgis.core import (
     NULL, Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeature, QgsGeometry,
     QgsApplication, QgsMapRendererCustomPainterJob, QgsMapSettings, QgsPointXY, QgsProject,
-    QgsRasterLayer, QgsRectangle, QgsTask, QgsVectorLayer,
+    QgsRasterLayer, QgsRectangle, QgsSettings, QgsTask, QgsVectorLayer,
 )
 from qgis.PyQt import sip
-from qgis.PyQt.QtCore import QRect, QSize, Qt, QTimer
-from qgis.PyQt.QtGui import QColor, QIcon, QImage, QPainter
+from qgis.PyQt.QtCore import QRect, QSize, Qt, QTimer, QUrl
+from qgis.PyQt.QtGui import QColor, QDesktopServices, QIcon, QImage, QPainter
 from qgis.PyQt.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QLabel, QMessageBox, QSpinBox,
-    QVBoxLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QGroupBox, QLabel, QLineEdit, QMessageBox,
+    QPushButton, QSpinBox, QVBoxLayout,
 )
 
-from . import fetchers
+from . import fetchers, twin
 
 try:  # Qt6 moved QAction to QtGui
     from qgis.PyQt.QtGui import QAction
@@ -51,7 +51,9 @@ LAMP_STEP, MAX_DASH, MAX_LAMP, MAX_ZEBRA, TILE_M = 35.0, 6000, 800, 400, 60.0
 FIELDS = {
     "buildings": "height:double&field=building_levels:double&field=roof_shape:string&field=roof_height:double"
                  "&field=material:string&field=name:string&field=building:string&field=is_part:integer"
-                 "&field=height_src:string&field=shape_src:string",
+                 "&field=height_src:string&field=shape_src:string&field=facade_src:string&field=facade_mat:string"
+                 "&field=facade_hex:string&field=balcony_type:string&field=window_cols:integer"
+                 "&field=window_style:string&field=roof_type:string&field=floors_vlm:integer",
     "roads": "highway:string&field=lanes:double&field=width:double&field=oneway:string&field=name:string"
              "&field=surface:string&field=tunnel:string&field=shape_src:string",
     "trees": "leaf_type:string&field=genus:string&field=species:string&field=height:double",
@@ -222,6 +224,33 @@ class FetchDialog(QDialog):
         self.off_cb.toggled.connect(self.off_combo.setEnabled)
         lay.addWidget(self.off_cb)
         lay.addWidget(self.off_combo)
+        self.twin_box = QGroupBox("Dijital İkiz Cephe Analizi (Sokak Görünümü + AI) / Digital twin facades (street photo + free AI)")
+        self.twin_box.setCheckable(True)
+        self.twin_box.setChecked(False)  # off by default: v4.3 behaviour unchanged
+        tl = QVBoxLayout(self.twin_box)
+        st = QgsSettings()
+        self.twin_primary = QComboBox()
+        self.twin_primary.addItems(["Yerel Ollama (gizli, ücretsiz) / local", "OpenRouter :free", "Groq free", "Google AI Studio free"])
+        self.twin_primary.setCurrentIndex(int(st.value("SpatialPulse/twin/primary", 0) or 0))
+        tl.addWidget(self.twin_primary)
+        self.twin_keys = {}
+        for name, label in (("openrouter", "OpenRouter"), ("groq", "Groq"), ("google", "Google AI Studio")):
+            le = QLineEdit(str(st.value("SpatialPulse/twin/key_" + name, "") or ""))
+            le.setEchoMode(QLineEdit.EchoMode.Password)
+            le.setPlaceholderText("%s API key (ücretsiz / free, isteğe bağlı)" % label)
+            btn = QPushButton("Anahtar Al / Bağla")
+            btn.clicked.connect(lambda *_, u=twin.CLOUD[name]["keys_url"]: QDesktopServices.openUrl(QUrl(u)))
+            row = QVBoxLayout()
+            row.addWidget(le)
+            row.addWidget(btn)
+            tl.addLayout(row)
+            self.twin_keys[name] = le
+        self.twin_mapillary = QLineEdit(str(st.value("SpatialPulse/twin/mapillary", "") or ""))
+        self.twin_mapillary.setPlaceholderText("Mapillary token (ücretsiz, isteğe bağlı) - KartaView anahtarsız")
+        tl.addWidget(self.twin_mapillary)
+        tl.addWidget(QLabel("Gizlilik: bulut seçilirse cephe fotoğrafı o servise gider; Ollama yereldir. "
+                            "Fotoğraf: KartaView/Mapillary CC-BY-SA."))
+        lay.addWidget(self.twin_box)
         lay.addWidget(QLabel("Yükseklik Modu / Height Source"))
         self.combo = QComboBox()
         self.combo.addItems(["Otomatik Uydu (GHSL/DSM) + Kentsel Analiz (Önerilen)",
@@ -241,6 +270,19 @@ class FetchDialog(QDialog):
 
     def selected(self):
         return [k for k, cb in self.boxes.items() if cb.isChecked()]
+
+    def twin_cfg(self):
+        """None when off; else {chain, mapillary} (keys are stored in QgsSettings, never in the project)."""
+        if not self.twin_box.isChecked():
+            return None
+        st = QgsSettings()
+        keys = {k: le.text().strip() for k, le in self.twin_keys.items()}
+        for k, v in keys.items():
+            st.setValue("SpatialPulse/twin/key_" + k, v)
+        st.setValue("SpatialPulse/twin/primary", self.twin_primary.currentIndex())
+        st.setValue("SpatialPulse/twin/mapillary", self.twin_mapillary.text().strip())
+        primary = ("ollama", "openrouter", "groq", "google")[self.twin_primary.currentIndex()]
+        return {"chain": twin.build_chain(primary, keys), "mapillary": self.twin_mapillary.text().strip()}
 
     def ml_enabled(self):
         return self.ml_cb.isChecked()
@@ -333,11 +375,12 @@ def _stitch(tiles):
 class _FetchTask(QgsTask):
     """Background download (stdlib only, no QGIS objects touched): Overpass + parse + Terrarium DEM GeoTIFF."""
 
-    def __init__(self, bbox, kinds, want_dem, need_roads, on_done, want_tiles=False, tile_source="osm", want_ml=False):
+    def __init__(self, bbox, kinds, want_dem, need_roads, on_done, want_tiles=False, tile_source="osm", want_ml=False, twin_cfg=None, skip_rings=None, cache_dir=None):
         super().__init__("SpatialPulse: OSM + DEM", getattr(QgsTask, "Flag", QgsTask).CanCancel)
         self.bbox, self.kinds, self.want_dem, self.need_roads, self.on_done = bbox, kinds, want_dem, need_roads, on_done
         self.want_tiles, self.tiles, self.tile_source = want_tiles, None, tile_source
         self.want_ml, self.ml = want_ml, None
+        self.twin_cfg, self.skip_rings, self.cache_dir, self.twin_stats = twin_cfg, skip_rings or [], cache_dir, None
         self.osm, self.roads_est, self.dem_pack, self.errors, self.cancelled = None, [], None, [], False
         self._n = 0
 
@@ -377,6 +420,17 @@ class _FetchTask(QgsTask):
                 except Exception as exc:
                     self.ml = None
                     self.errors.append("Overture unavailable, continuing with OSM only: %s" % exc)
+            if self.twin_cfg and self.osm and "buildings" in self.kinds:  # street photo + free VLM; failures keep v4.3 data
+                try:
+                    roads = self.osm.get("roads") if "roads" in self.kinds else self.roads_est
+                    cfg = self.twin_cfg
+                    fns = [twin.kartaview_nearby] + ([lambda la, lo, t=cfg["mapillary"]: twin.mapillary_nearby(la, lo, t)]
+                                                     if cfg["mapillary"] else [])
+                    todo = fetchers.drop_intersecting(self.osm["buildings"], self.skip_rings)  # official footprints win
+                    self.twin_stats = twin.enrich_buildings(todo, roads or [], fns, cfg["chain"], self.cache_dir,
+                                                            cancel=self.isCanceled, log=lambda m: len(self.errors) < 8 and self.errors.append("Twin: " + m[:160]))
+                except Exception as exc:
+                    self.errors.append("Digital twin skipped, v4.3 data kept: %s" % exc)
             return True
         except _Cancelled:
             self.cancelled = True
@@ -422,8 +476,12 @@ class SpatialPulsePlugin:
         live.toggled.connect(self._toggle_live)
         reset = QAction(icon, "Reset Origin Anchor", self.iface.mainWindow())
         reset.triggered.connect(lambda *_: self.reset_anchor(notify=True))
+        pip = QAction(icon, "4. Sokak Denetçisi (PiP) / Street PiP", self.iface.mainWindow())
+        pip.setCheckable(True)
+        pip.toggled.connect(self._toggle_pip)
+        self.pip_action, self._pip, self._pip_tool = pip, None, None
         self.live_action = live
-        self.actions = [fetch, send, live, reset]
+        self.actions = [fetch, send, live, reset, pip]
         for a in self.actions:
             self.iface.addToolBarIcon(a)
             self.iface.addPluginToMenu("&SpatialPulse", a)
@@ -465,6 +523,32 @@ class SpatialPulsePlugin:
             self._msg("Origin anchor and cumulative extent reset.")
 
     # ---------------------------------------------------------- live editing
+    def _toggle_pip(self, checked):
+        """Built-in PiP street inspector (street_pip.py); lazy import so QtWebEngine problems never break the plugin."""
+        canvas = self.iface.mapCanvas()
+        if not checked:
+            if self._pip is not None:
+                self._pip.clear_cone()
+                self._pip.hide()
+            if self._pip_tool is not None:
+                canvas.unsetMapTool(self._pip_tool)
+            return
+        try:
+            from . import street_pip
+            st = QgsSettings()
+            keys = {k: str(st.value("SpatialPulse/twin/key_" + k, "") or "") for k in twin.CLOUD}
+            primary = ("ollama", "openrouter", "groq", "google")[int(st.value("SpatialPulse/twin/primary", 0) or 0)]
+            tok = str(st.value("SpatialPulse/twin/mapillary", "") or "")
+            fns = [twin.kartaview_nearby] + ([lambda la, lo: twin.mapillary_nearby(la, lo, tok)] if tok else [])
+            ctl = street_pip.PipController(lambda: twin.build_chain(primary, keys), fns,
+                                           cache_dir=os.path.join(self.plugin_dir, "cache", "facades"))
+            self._pip = street_pip.PipWindow(self.iface, ctl)
+            self._pip_tool = street_pip.PipTool(canvas, self._pip.on_view)
+            canvas.setMapTool(self._pip_tool)
+        except Exception as exc:  # never crash QGIS
+            self._msg("Street PiP unavailable: %s" % exc, Qgis.MessageLevel.Critical)
+            self.pip_action.setChecked(False)
+
     def _toggle_live(self, checked):
         if checked:
             self._bind_live(self.iface.activeLayer())
@@ -651,6 +735,10 @@ class SpatialPulsePlugin:
             if i % 25 == 0:
                 step(None, 0)
             p = it["props"]
+            if p.get("facade_src") in twin.TWIN_SRC:  # twin already fixed height + provenance (real or VLM_VERIFIED)
+                counts[p["height_src"]] = counts.get(p["height_src"], 0) + 1
+                p["shape_src"] = fetchers.decide_shape_src(p.get("roof_shape"), p["height_src"])
+                continue
             area, dsm_h, rc = 0.0, None, None
             if mode == 1 and not p.get("height") and not p.get("building_levels"):
                 g = QgsGeometry.fromPolygonXY([[QgsPointXY(x, y) for x, y in rg + [rg[0]]] for rg in it["coords"]]).makeValid()
@@ -681,7 +769,7 @@ class SpatialPulsePlugin:
         want = dlg.selected()
         if not want:
             return False
-        mode, floors, official = dlg.mode(), dlg.floors(), dlg.official_layer()
+        mode, floors, official, twin_cfg = dlg.mode(), dlg.floors(), dlg.official_layer(), dlg.twin_cfg()
         w, s, e, n = bbox = self._canvas_bbox()
         kw, kh = (e - w) * 111.32 * math.cos(math.radians((s + n) / 2)), (n - s) * 110.57
         if e - w > WARN_EXTENT_DEG or n - s > WARN_EXTENT_DEG:
@@ -698,8 +786,9 @@ class SpatialPulsePlugin:
             self._msg("A download is already running / Zaten bir indirme sürüyor.", Qgis.MessageLevel.Warning)
             return False
         fetchers.NOTES.clear()
-        need_roads = "buildings" in kinds and "roads" not in kinds and mode == 1  # road classes for the urban estimate
-        task = _FetchTask(bbox, kinds, "dem" in want, need_roads, want_tiles="basemap" in want, tile_source=dlg.tile_source(), want_ml=dlg.ml_enabled(), on_done=
+        need_roads = "buildings" in kinds and "roads" not in kinds and (mode == 1 or bool(twin_cfg))  # road classes for the urban estimate
+        task = _FetchTask(bbox, kinds, "dem" in want, need_roads, want_tiles="basemap" in want, tile_source=dlg.tile_source(), want_ml=dlg.ml_enabled(), twin_cfg=twin_cfg, skip_rings=self._official_rings(official),
+                          cache_dir=os.path.join(self.plugin_dir, "cache", "facades"), on_done=
                           lambda ok, t=None: self._fetch_done(self._task, ok, bbox, kinds, mode, floors, official))
         self._task = task
         self._msg("Downloading in background (see QGIS task manager) / Arka planda indiriliyor...")
@@ -753,6 +842,10 @@ class SpatialPulsePlugin:
                 self._msg("OSM downloaded (%s)%s." % (", ".join("%s:%d" % (k, len(osm[k])) for k in kinds),
                           (" heights: " + ", ".join("%s=%d" % kv for kv in sorted(counts.items()))) if counts else ""),
                           Qgis.MessageLevel.Success)
+            if task.twin_stats:
+                st = task.twin_stats
+                self._msg("Dijital ikiz: %d bina doğrulandı (STREET_VLM), %d denendi, %d atlandı. Foto: KartaView/Mapillary CC-BY-SA; "
+                          "hiçbir değer uydurulmadı." % (st["verified"], st["tried"], st["skipped"]), Qgis.MessageLevel.Info)
             if task.dem_pack:
                 dem = QgsRasterLayer(task.dem_pack, "SP_Auto_DEM")
                 if dem.isValid():
@@ -1309,6 +1402,12 @@ class SpatialPulsePlugin:
                              "roof_height": self._num(f, fmap, ("roof_height",)),
                              "material": _str(f, fmap, "material"), "name": _str(f, fmap, "name"),
                              "is_part": self._is_part(f, fmap), "roof_on_top": on_top}
+                    if _str(f, fmap, "facade_src") in twin.TWIN_SRC:  # digital twin: only values read from a real photo
+                        extra.update({"facade_src": _str(f, fmap, "facade_src"), "facade_mat": _str(f, fmap, "facade_mat"),
+                                      "facade_hex": _str(f, fmap, "facade_hex"), "balcony_type": _str(f, fmap, "balcony_type"),
+                                      "window_style": _str(f, fmap, "window_style"), "roof_type": _str(f, fmap, "roof_type"),
+                                      "window_cols": int(self._num(f, fmap, ("window_cols",)) or 0),
+                                      "floors_vlm": int(self._num(f, fmap, ("floors_vlm",)) or 0)})
                     h = fetchers.clamp_height(h, hs)
                     base_off, height, skirt = 0.0, h, "ground"  # anti z-fighting offset (on true DEM level)
                 elif cat == "water":
@@ -1417,6 +1516,9 @@ class SpatialPulsePlugin:
             meta = dict(common, layer_uid=sanitize_name(lyr.id()), layer_name=lyr.name(), sanitized_name=p["name"],
                         geom_category=p["category"])
             layers_json.append({"meta": meta, "features": feats})
+        for lj in layers_json:
+            if lj["meta"]["geom_category"] == "building":
+                self._free_segments(lj["features"], ax, ay)
         # protocol: top-level meta/features = first layer (v1 compatible); "layers" = every layer of this send
         data = {"meta": layers_json[0]["meta"],
                 "features": layers_json[0]["features"] if len(layers_json) == 1 else [], "layers": layers_json}
@@ -1427,6 +1529,29 @@ class SpatialPulsePlugin:
                    if terrain else ("DEM: %s has no valid cells here" % dem_layer.name() if dem_layer else "No DEM -> flat ground"))
         self._msg("Sent %d objects from %s to Blender. %s"
                   % (total, ", ".join("'%s'" % p["layer"].name() for p in preps), dem_txt), Qgis.MessageLevel.Success)
+
+    def _free_segments(self, feats, ax, ay):
+        """Twin buildings: outer edges whose 1.2 m outward strip touches neither a neighbour building nor the road
+        asphalt (v4.2 geometry) -> free_segs for Blender (protruding balconies never spill onto roads/neighbours)."""
+        asph, bld = self._geo.get("asph"), self._geo.get("bld")
+        for ft in feats:
+            if ft.get("facade_src") not in twin.TWIN_SRC or not ft.get("rings"):
+                continue
+            segs = []
+            for ring in ft["rings"][:1]:
+                pts = [(x + ax, y + ay) for x, y in ring]
+                for i in range(len(pts)):
+                    a, b = pts[i], pts[(i + 1) % len(pts)]
+                    if math.hypot(b[0] - a[0], b[1] - a[1]) < 1.9:
+                        continue
+                    strip = QgsGeometry.fromPolygonXY([[QgsPointXY(*q) for q in
+                                                        twin.edge_strip(a, b, twin.outward_normal(pts, i))]])
+                    if (asph is not None and strip.intersects(asph)) or (
+                            bld is not None and strip.intersection(bld).area() > 0.02):
+                        continue
+                    segs.append([round(ring[i][0], 3), round(ring[i][1], 3),
+                                 round(ring[(i + 1) % len(ring)][0], 3), round(ring[(i + 1) % len(ring)][1], 3)])
+            ft["free_segs"] = segs
 
     def _render_basemap(self, extent, utm):
         layers = [l for l in self.iface.mapCanvas().layers() if l.id() not in self.sent_ids]

@@ -428,7 +428,7 @@ def write_geotiff(path, width, height, rows, merc_bounds):
 
 
 # ------------------------------------------------- height-source pure helpers
-HEIGHT_SRC = ("USER_VERIFIED", "OSM_REAL", "SAT_GHSL_DSM", "ML_HEIGHT", "URBAN_EST", "DEFAULT_6M", "MANUAL")
+HEIGHT_SRC = ("USER_VERIFIED", "VLM_VERIFIED", "OSM_REAL", "SAT_GHSL_DSM", "ML_HEIGHT", "URBAN_EST", "DEFAULT_6M", "MANUAL")
 HEIGHT_EDIT_FIELDS = ("height", "yukseklik", "h")
 FLOOR_EDIT_FIELDS = ("building_levels", "kat", "kat_adedi", "floors", "levels")
 ROAD_BONUS = {"motorway": 6.0, "trunk": 6.0, "primary": 6.0, "secondary": 4.0, "tertiary": 2.0, "unclassified": 0.0,

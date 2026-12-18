@@ -109,7 +109,7 @@ zfn = sp._state["zfn"]
 check(abs(zfn(-50, 0)) < 1e-9 and abs(zfn(50, 0) - 125.0) < 1e-4 and abs(zfn(0.0, 3.3) - zfn(0.0, 0.0)) < 1e-6, "terrain sampler matches grid")
 bld = [o for k, o in obs.items() if k.startswith("SP_Bld")][0]
 V = bld.data.vertices
-check(len(bld.data.materials) == 7 and "D5_Foundation" not in [m.name for m in bld.data.materials], "no D5_Foundation slot / plinth")
+check(len(bld.data.materials) == 10 and "D5_Foundation" not in [m.name for m in bld.data.materials], "no D5_Foundation slot / plinth")
 allv = [v.co.copy() for v in V]
 
 
@@ -148,7 +148,7 @@ satc = [tuple(ca.data[li].color) for p in bld.data.polygons if all(-6.01 <= bld.
 osmc = [tuple(ca.data[li].color) for p in bld.data.polygons if all(10 <= bld.data.vertices[i].co.x <= 22 for i in p.vertices) for li in p.loop_indices]
 check(satc and all(abs(c[0] - 0.10) < 1e-3 and abs(c[1] - 0.80) < 1e-3 and abs(c[2] - 0.90) < 1e-3 for c in satc), "ML_HEIGHT building gets the cyan Verify Source Colors tint (%d corners)" % len(satc))
 check(osmc and all(abs(c[0] - 0.45) < 1e-3 for c in osmc), "OSM_REAL buildings keep their own colour")
-check(len(sp.LEGEND) == 6 and "ML_HEIGHT" in sp.LEGEND and "leg5" in sp._T, "legend lists ML_HEIGHT")
+check(len(sp.LEGEND) == 7 and "ML_HEIGHT" in sp.LEGEND and "VLM_VERIFIED" in sp.LEGEND and "leg6" in sp._T, "legend lists ML_HEIGHT + VLM_VERIFIED")
 sz = [v.co.z - zfn(v.co.x, v.co.y) for v in bld.data.vertices if -6.01 <= v.co.x <= 2.01 and -40.01 <= v.co.y <= -33.99]
 check(min(sz) >= -1e-3 and max(sz) < 5.01 + 6 * 0.6, "SAT building: nothing underground, height 5 m from terrain")
 check(len(ter.data.vertices) == (2 * 8 + 1) ** 2 and int(ter["sp_cols"]) == 17, "terrain upsampled 9x9 -> 17x17 (5 m-ish cells)")
@@ -237,7 +237,7 @@ for terrain_on in (True, False):
     except Exception as exc:
         ok, log = False, [("EXC", repr(exc))]
     labels = [t for n_, t in log if n_ == "label" and t]
-    check(ok and any(str(t).startswith("v4.3.0 | DEM: " + ("OK" if terrain_on else "--")) for t in labels) and len(log) > 25,
+    check(ok and any(str(t).startswith("v5.0.0 | DEM: " + ("OK" if terrain_on else "--")) for t in labels) and len(log) > 25,
           "panel draw() complete, terrain=%s (%d widget calls)" % (terrain_on, len(log)))
 print("RESULT", "FAIL" if fails else "OK")
 sys.exit(1 if fails else 0)

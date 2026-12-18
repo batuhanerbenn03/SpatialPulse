@@ -2,7 +2,7 @@
 bl_info = {
     "name": "SpatialPulse - QGIS Live Bridge",
     "author": "SpatialPulse Contributors",
-    "version": (4, 3, 0),
+    "version": (5, 0, 0),
     "blender": (5, 3, 0),
     "location": "3D Viewport > N-Panel > SpatialPulse",
     "description": "QGIS to Blender bridge: buildings, roofs, facades, roads, trees, water, DEM terrain, D5 PBR materials, "
@@ -41,13 +41,16 @@ VERIFY_MATS = ("D5_Wall_Plaster", "D5_Wall_Brick", "D5_Roof_Tiles", "D5_Roof_Con
 SRC_COLORS = {"USER_VERIFIED": (0.02, 0.30, 0.08, 1.0), "OSM_REAL": (0.45, 0.85, 0.30, 1.0),
               "SAT_GHSL_DSM": (0.10, 0.35, 0.95, 1.0), "URBAN_EST": (1.0, 0.50, 0.05, 1.0),
               "DEFAULT_6M": (0.5, 0.5, 0.5, 1.0), "MANUAL": (0.5, 0.5, 0.5, 1.0),
-              "ML_HEIGHT": (0.10, 0.80, 0.90, 1.0)}
-LEGEND = ("USER_VERIFIED", "OSM_REAL", "SAT_GHSL_DSM", "URBAN_EST", "DEFAULT_6M", "ML_HEIGHT")
+              "ML_HEIGHT": (0.10, 0.80, 0.90, 1.0), "VLM_VERIFIED": (0.15, 0.75, 0.45, 1.0)}
+LEGEND = ("USER_VERIFIED", "OSM_REAL", "SAT_GHSL_DSM", "URBAN_EST", "DEFAULT_6M", "ML_HEIGHT", "VLM_VERIFIED")
 
 # building / road material slots (material_index)
 BLD_MATS = ("D5_Wall_Plaster", "D5_Wall_Brick", "D5_Roof_Tiles", "D5_Roof_Concrete", "D5_Window_Glass",
-            "D5_Window_Frame", "D5_Balcony")
-M_PLASTER, M_BRICK, M_TILES, M_CONC, M_GLASS, M_FRAME, M_BALC = range(7)
+            "D5_Window_Frame", "D5_Balcony", "D5_Shopfront_Glass", "D5_Balcony_Rail", "D5_Roof_Metal")
+M_PLASTER, M_BRICK, M_TILES, M_CONC, M_GLASS, M_FRAME, M_BALC, M_SHOP, M_RAIL, M_METAL = range(10)
+TWIN_SRC = ("STREET_VLM", "USER_VLM")
+MAX_TWIN_DETAIL, MAX_FACADE_MATS = 300, 48
+FACADE_ROUGH = {"stucco": 0.90, "brick": 0.85, "stone": 0.80, "concrete": 0.92, "glass": 0.06}
 ROAD_MATS = ("D5_Asphalt", "D5_Road_Markings", "D5_Sidewalk", "D5_BikeLane", "D5_Median_Grass")
 ROAD_IDX = {"asphalt": 0, "marking": 1, "crosswalk": 1, "sidewalk": 2, "bike": 3, "median": 4, "park": 0, "curb": 1}
 ROOF_MAP = {"gabled": "gabled", "gambrel": "gabled", "mansard": "hipped", "saltbox": "gabled", "skillion": "skillion", "hipped": "hipped",
@@ -79,6 +82,7 @@ _T = {
     "leg2": ("Mavi: SAT_GHSL_DSM (DSM/GHSL rasteri)", "Blue: SAT_GHSL_DSM (DSM/GHSL raster)"),
     "leg3": ("Turuncu: URBAN_EST (kentsel tahmin)", "Orange: URBAN_EST (urban estimate)"),
     "leg5": ("Camgöbeği: ML_HEIGHT (Overture/Microsoft ML yüksekliği)", "Cyan: ML_HEIGHT (Overture/Microsoft ML height)"),
+    "leg6": ("Yeşil-turkuaz: VLM_VERIFIED (sokak fotoğrafı + AI, çapraz doğrulandı)", "Teal: VLM_VERIFIED (street photo + AI, cross-checked)"),
     "leg4": ("Gri: DEFAULT_6M / MANUAL", "Grey: DEFAULT_6M / MANUAL"),
     "glbok": ("GLB kaydedildi (%d nesne): %s", "GLB saved (%d objects): %s"),
 }
@@ -254,6 +258,18 @@ def _pbr(name):
             if tn in b.inputs:
                 b.inputs[tn].default_value = 0.25
                 break
+    elif name == "D5_Shopfront_Glass":
+        col = (0.05, 0.09, 0.11)
+        b.inputs["Base Color"].default_value = col + (1.0,)
+        b.inputs["Metallic"].default_value, b.inputs["Roughness"].default_value = 0.1, 0.03
+        for tn in ("Transmission Weight", "Transmission"):
+            if tn in b.inputs:
+                b.inputs[tn].default_value = 0.4
+                break
+    elif name in ("D5_Balcony_Rail", "D5_Roof_Metal"):
+        col = (0.10, 0.11, 0.12) if name == "D5_Balcony_Rail" else (0.42, 0.44, 0.46)
+        b.inputs["Base Color"].default_value = col + (1.0,)
+        b.inputs["Metallic"].default_value, b.inputs["Roughness"].default_value = 0.85, 0.35
     elif name == "D5_Road_Markings":
         col = (0.90, 0.90, 0.88)
         b.inputs["Base Color"].default_value = col + (1.0,)
@@ -690,6 +706,109 @@ def _facade(bm, rings, gz, wall_h, shared):
                             f.material_index = M_BALC
 
 
+def _lin(c):
+    c = c / 255.0
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _facade_mat(kind, hexcol):
+    """D5-compatible PBR bucket D5_Facade_<Kind>_<RRGGBB>: colours quantised (8 levels/channel); at most 48 distinct
+    facade materials per import - beyond that the nearest existing bucket is reused."""
+    try:
+        rgb = [int(hexcol[i:i + 2], 16) for i in (1, 3, 5)]
+    except (TypeError, ValueError):
+        rgb = [200, 190, 170]
+    q = [min(255, int(round(c / 36.0)) * 36) for c in rgb]
+    reg = _state.setdefault("fmats", {})
+    key = (kind, tuple(q))
+    if key not in reg and len(reg) >= MAX_FACADE_MATS:
+        key = min(reg, key=lambda k: (k[0] != kind, sum((a - b) ** 2 for a, b in zip(k[1], q))))
+    name = "D5_Facade_%s_%02X%02X%02X" % ((key[0].capitalize(),) + tuple(key[1]))
+    if key not in reg:
+        reg[key] = name
+    mat = bpy.data.materials.get(name)
+    if mat is None:
+        mat = _material(name, tuple(_lin(c) for c in key[1]) + (1.0,), FACADE_ROUGH.get(key[0], 0.9))
+        if key[0] == "glass":
+            _bsdf(mat.node_tree).inputs["Metallic"].default_value = 0.3
+    return mat
+
+
+def _slot(slots, mat):
+    for i, m in enumerate(slots):
+        if m is mat:
+            return i
+    slots.append(mat)
+    return len(slots) - 1
+
+
+def _edge_free(segs, a, b):
+    """QGIS-verified balcony-free edge (outside neighbours and road asphalt); None = fixture without that info."""
+    if segs is None:
+        return True
+    mx, my = (a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0
+    return any(_seg_dist(mx, my, (g[0], g[1]), (g[2], g[3])) < 0.2 for g in segs)
+
+
+def _cube(bm, c, scale, rot, mat):
+    mtx = Matrix.Translation(c) @ Matrix.Rotation(rot, 4, 'Z') @ Matrix.Diagonal((scale[0], scale[1], scale[2], 1.0))
+    for fc in {fc for v in bmesh.ops.create_cube(bm, size=1.0, matrix=mtx)["verts"] for fc in v.link_faces}:
+        fc.material_index = mat
+
+
+def _twin_facade(bm, rings, bz, wall_h, f, shared):
+    """Real-photo parameters (v5.0): floors, window columns/style, shopfront ground floor, balcony type. Windows only on
+    free outer edges >= 1.9 m (party walls skipped); protruding balconies additionally need the QGIS free_segs flag."""
+    nf = max(1, min(40, int(f.get("floors_vlm") or 1)))
+    fh = max(2.4, min(4.5, wall_h / nf))
+    cols, style, bal = max(1, int(f.get("window_cols") or 3)), f.get("window_style"), f.get("balcony_type")
+    segs = f.get("free_segs")
+    top = bz + wall_h - 0.1
+    for ri, ring in enumerate(rings):
+        for ei, (x0, y0) in enumerate(ring):
+            x1, y1 = ring[(ei + 1) % len(ring)]
+            L = math.hypot(x1 - x0, y1 - y0)
+            if L < 1.9 or (ri, ei) in shared:
+                continue
+            ux, uy = (x1 - x0) / L, (y1 - y0) / L
+            nx, ny = uy, -ux  # outward (rings are CCW after _norm_rings)
+            usable = L - 0.9
+            nc = max(1, min(cols, int(usable // 1.4)))
+            ml = usable / nc
+            ww, wh = (min(1.6, ml * 0.7), 1.1) if style == "horizontal" else (min(1.0, ml * 0.55), 1.5)
+            free = _edge_free(segs, (x0, y0), (x1, y1))
+            for k in range(nf):
+                z0 = bz + k * fh
+                if k == 0 and style == "shopfront_ground":
+                    sw, sh = L - 1.2, min(2.3, fh - 0.5)
+                    _wquad(bm, (x0 + x1) / 2, (y0 + y1) / 2, ux, uy, nx, ny, sw + 0.12, z0 + 0.2, sh + 0.1, 0.02, M_FRAME)
+                    _wquad(bm, (x0 + x1) / 2, (y0 + y1) / 2, ux, uy, nx, ny, sw, z0 + 0.3, sh - 0.1, 0.045, M_SHOP)
+                    continue
+                zb = z0 + max(0.6, (fh - wh) / 2.0)
+                if zb + wh > top:
+                    continue
+                for m in range(nc):
+                    t = 0.45 + (m + 0.5) * ml
+                    cx, cy = x0 + ux * t, y0 + uy * t
+                    _wquad(bm, cx, cy, ux, uy, nx, ny, ww + 0.14, zb - 0.05, wh + 0.1, 0.02, M_FRAME)
+                    _wquad(bm, cx, cy, ux, uy, nx, ny, ww, zb, wh, 0.045, M_GLASS)
+                if k == 0 or bal in (None, "none") or L < 3.0 or z0 + 1.1 > top:
+                    continue
+                nb = max(1, int((L - 1.0) // 3.0))
+                bl = min(3.0, L / nb - 0.6)
+                for j in range(nb):
+                    t = L * (j + 0.5) / nb
+                    cx, cy = x0 + ux * t, y0 + uy * t
+                    if bal == "protruding" and free:  # 1.0 m slab + rail, only where QGIS proved the strip is free
+                        rot = math.atan2(uy, ux)
+                        _cube(bm, (cx + nx * 0.5, cy + ny * 0.5, z0 - 0.06), (bl, 1.0, 0.12), rot, M_BALC)
+                        _cube(bm, (cx + nx * 0.97, cy + ny * 0.97, z0 + 1.0), (bl, 0.05, 0.05), rot, M_RAIL)
+                        _cube(bm, (cx + nx * 0.97, cy + ny * 0.97, z0 + 0.55), (bl, 0.02, 0.9), rot, M_RAIL)
+                    elif bal == "recessed":  # dark niche in the wall plane + rail line
+                        _wquad(bm, cx, cy, ux, uy, nx, ny, bl, z0 + 0.1, min(2.0, fh * 0.75), 0.01, M_FRAME)
+                        _wquad(bm, cx, cy, ux, uy, nx, ny, bl, z0 + 1.0, 0.05, 0.05, M_RAIL)
+
+
 # --------------------------------------------------------- urban furniture
 def _template(name, build, mats):
     ob = bpy.data.objects.get(name)
@@ -978,7 +1097,12 @@ def _build_layer(meta, feats, coll, sc):
         want = bool(getattr(sc, "sp_facades", False))
         if want and len(feats) > MAX_FACADE_BUILDINGS:
             _state["warn"], want = tr("skip"), False
-        party = _party_edges(rl) if want else None
+        order = sorted((i for i, f in enumerate(feats) if f.get("facade_src") in TWIN_SRC and rl[i]),
+                       key=lambda i: -_area(rl[i][0]))
+        if len(order) > MAX_TWIN_DETAIL:
+            _state["warn"] = tr("skip")
+        twin_ok = set(order[:MAX_TWIN_DETAIL])
+        party = _party_edges(rl) if (want or twin_ok) else None
         col_layer = bm_main.loops.layers.float_color.new("SP_SourceColor")
         for i, f in enumerate(feats):
             try:
@@ -986,15 +1110,24 @@ def _build_layer(meta, feats, coll, sc):
                 if not rings:
                     continue
                 n0 = len(bm_main.faces)
+                tw = i in twin_ok
+                if tw and not f.get("roof_shape"):  # a real OSM roof_shape always wins; else the photo's roof type
+                    f = dict(f, roof_shape={"gabled": "gabled", "hipped": "hipped", "metal": "gabled"}.get(f.get("roof_type"), "flat"))
                 shape, rh, wall = _roof_params(f, rings)
                 bz, skirt = f.get("base_z", 0.0), f.get("skirt_depth", 0.0)
                 zfn = _state["zfn"]
                 if zfn is not None:  # real SP_Terrain: roof = highest terrain + height, walls hug the terrain below
                     bz = _footprint_range(rings[0])[1]
                 mat = M_BRICK if "brick" in str(f.get("material") or "").lower() else M_PLASTER
-                _build_poly(bm_main, rings, bz, wall, bz, mat, (shape, rh, M_TILES if shape != "flat" else M_CONC),
-                            drape=zfn)
-                if want:
+                roof_m = M_TILES if shape != "flat" else M_CONC
+                if tw:
+                    mat = _slot(slots, _facade_mat(f.get("facade_mat") or "stucco", f.get("facade_hex")))
+                    if f.get("roof_type") == "metal" and shape != "flat":
+                        roof_m = M_METAL
+                _build_poly(bm_main, rings, bz, wall, bz, mat, (shape, rh, roof_m), drape=zfn)
+                if tw:
+                    _twin_facade(bm_main, rings, bz, wall, f, party[i])
+                elif want:
                     _facade(bm_main, rings, bz, wall, party[i])
                 bm_main.faces.ensure_lookup_table()
                 col = SRC_COLORS.get(f.get("height_src") or "OSM_REAL", SRC_COLORS["DEFAULT_6M"])
@@ -1097,7 +1230,7 @@ def do_import(focus=False):
         return False
     _state["importing"] = True
     try:
-        _state["warn"], _state["labels"] = "", 0
+        _state["warn"], _state["labels"], _state["fmats"] = "", 0, {}
         data = _read_json()
         meta = data["meta"]
         layers = data.get("layers") or [{"meta": meta, "features": data["features"]}]

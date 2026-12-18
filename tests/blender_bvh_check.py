@@ -67,6 +67,10 @@ blds = [{"id": "b%d" % i, "height": 9.0, "base_z": 0.0, "skirt_depth": 1.5, "rin
                                                   (150, 100, 0.6, "hipped"), (-40, 150, 0.4, "flat"), (200, -60, 0.9, "flat")])]
 blds.append({"id": "sat", "height": 5.0, "base_z": 0.0, "skirt_depth": 0.0, "rings": [rect(-200, -150, 9, 7, 0.3)],
              "height_src": "ML_HEIGHT", "shape_src": "ML_FOOTPRINT", "roof_shape": "flat"})  # Overture ML height, 5 m
+blds.append({"id": "twin", "height": 12.0, "base_z": 0.0, "skirt_depth": 0.0, "rings": [rect(120, -150, 14, 11, 0.5)],
+             "height_src": "VLM_VERIFIED", "facade_src": "STREET_VLM", "floors_vlm": 4, "window_cols": 4, "window_style": "shopfront_ground",
+             "balcony_type": "protruding", "facade_mat": "stucco", "facade_hex": "#C8B89A", "roof_type": "flat_terrace",
+             "roof_shape": "flat"})  # photo-read twin on the slope: windows/balconies must not bury or hang
 parks = [feat("park", [rect(60, 60, 120, 90, 0.3), rect(60, 60, 30, 20, 0.3)[::-1]], "park", 0.25),
          feat("curb", [rect(60, 60, 120, 0.4, 0.3)], "curb", 0.35)]
 layers = [layer("Bld", "building", blds), layer("Rd", "road", roads), layer("Pk", "green", parks)]
@@ -126,7 +130,7 @@ check(not bad, "all surfaces within 2 cm of their layer offset (%d outliers)" % 
 
 buried = 0
 bobs = [o for o in bpy.data.objects if o.get("sp_layer", "").startswith("SP_Bld")]
-check(len(bobs) == 1 and len(bobs[0].data.materials) == 7 and "D5_Foundation" not in [m.name for m in bobs[0].data.materials],
+check(len(bobs) == 1 and len(bobs[0].data.materials) == 11 and "D5_Foundation" not in [m.name for m in bobs[0].data.materials],
       "buildings: single mass, no D5_Foundation plinth")
 V = [v.co.copy() for v in bobs[0].data.vertices]
 for b in blds:
