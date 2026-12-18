@@ -129,5 +129,38 @@ class GeometryTests(unittest.TestCase):
         self.assertAlmostEqual(fetchers.ring_area_m2(ring), 10000.0, delta=200.0)
 
 
+class V35LayerRuleTests(unittest.TestCase):
+    def test_z_stack_is_strictly_ordered(self):
+        z = fetchers.Z_OFF
+        self.assertEqual((z["asphalt"], z["marking"], z["sidewalk"], z["park"], z["curb"]), (0.04, 0.065, 0.16, 0.14, 0.18))
+        order = ["asphalt", "marking", "park", "sidewalk", "curb"]
+        self.assertEqual(order, sorted(order, key=lambda k: z[k]))
+        self.assertEqual(z["bike"], z["sidewalk"])
+
+    def test_sea_cells_sink_to_minus_2_5(self):
+        out = fetchers.sea_depress([0.0, 0.15, 0.16, 3.0, -1.0])
+        self.assertEqual(out, [-2.5, -2.5, 0.16, 3.0, -2.5])
+
+    def test_zebra_stripes_are_half_metre_pitch_one_and_symmetric(self):
+        offs = fetchers.zebra_offsets(8.0)
+        self.assertTrue(all(abs(b - a - 1.0) < 1e-9 for a, b in zip(offs, offs[1:])))
+        self.assertEqual(offs, [-o for o in reversed(offs)])
+        self.assertLess(max(offs) + 0.25, 4.0)  # inside the carriageway
+        self.assertEqual(fetchers.zebra_offsets(4.0), [])  # narrow road: no crossing
+
+    def test_zebra_block_sits_3_5_m_behind_the_junction_mouth(self):
+        self.assertEqual(fetchers.zebra_span(40.0, 4.0, True), (29.5, 32.5))
+        self.assertEqual(fetchers.zebra_span(40.0, 4.0, False), (7.5, 10.5))
+        self.assertIsNone(fetchers.zebra_span(10.0, 4.0, True))  # too short: never produced
+
+    def test_furniture_only_on_walkable_zone_away_from_buildings(self):
+        ok = fetchers.furniture_ok
+        self.assertTrue(ok(True, False, 2.0))
+        self.assertFalse(ok(True, True, 5.0))    # on asphalt / crossing
+        self.assertFalse(ok(False, False, 5.0))  # not on sidewalk/median/park
+        self.assertFalse(ok(True, False, 1.4))   # < 1.5 m from a building
+        self.assertTrue(ok(None, False, 3.0))    # no zones in this batch: only exclusions apply
+
+
 if __name__ == "__main__":
     unittest.main()

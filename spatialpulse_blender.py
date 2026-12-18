@@ -24,6 +24,7 @@ from mathutils import Matrix, Vector
 
 BRIDGE_JSON = os.path.join(tempfile.gettempdir(), "spatialpulse_bridge.json")
 BRIDGE_PNG = os.path.join(tempfile.gettempdir(), "spatialpulse_basemap.png")
+SEA_LEVEL, SEA_Z, PARAPET_H, PARAPET_T = 0.15, -2.5, 0.35, 0.25  # mirrors fetchers.SEA_*; flat-roof parapet
 COLL = "SpatialPulse_Import"
 SUN = "SpatialPulse_Sun"
 TREE_TPL = "_SP_Tree_Broadleaf"
@@ -44,8 +45,8 @@ BLD_MATS = ("D5_Wall_Plaster", "D5_Wall_Brick", "D5_Roof_Tiles", "D5_Roof_Concre
             "D5_Window_Frame", "D5_Balcony")
 M_PLASTER, M_BRICK, M_TILES, M_CONC, M_GLASS, M_FRAME, M_BALC = range(7)
 ROAD_MATS = ("D5_Asphalt", "D5_Road_Markings", "D5_Sidewalk", "D5_BikeLane", "D5_Median_Grass")
-ROAD_IDX = {"asphalt": 0, "marking": 1, "crosswalk": 1, "sidewalk": 2, "bike": 3, "median": 4}
-ROOF_MAP = {"gabled": "gabled", "gambrel": "gabled", "mansard": "gabled", "saltbox": "gabled", "hipped": "hipped",
+ROAD_IDX = {"asphalt": 0, "marking": 1, "crosswalk": 1, "sidewalk": 2, "bike": 3, "median": 4, "park": 0, "curb": 1}
+ROOF_MAP = {"gabled": "gabled", "gambrel": "gabled", "mansard": "hipped", "saltbox": "gabled", "skillion": "skillion", "hipped": "hipped",
             "half-hipped": "hipped", "pyramidal": "pyramidal", "dome": "pyramidal", "flat": "flat"}
 
 _state = {"auto": False, "last_ts": 0.0, "last_mtime": 0.0, "importing": False,
@@ -324,6 +325,21 @@ def _roof_faces(bm, loop, ztop, shape, rh, mat):
     lo, hi = (umin + hw, umax - hw) if shape == "hipped" else (umin, umax)
     if lo > hi:
         lo = hi = (umin + umax) / 2.0
+    if shape == "skillion":  # one sloped plane, high side = +v edge; wall wedges close the sides
+        vmin, vmax = min(vs), max(vs)
+        top = [bm.verts.new((pts[i][0], pts[i][1], ztop + rh * (vs[i] - vmin) / ((vmax - vmin) or 1.0))) for i in range(n)]
+        for i in range(n):
+            j = (i + 1) % n
+            for quad in ((loop[i], loop[j], top[j], top[i]),):
+                try:
+                    bm.faces.new(quad).material_index = mat
+                except ValueError:
+                    pass
+        try:
+            bm.faces.new(top).material_index = mat
+        except ValueError:
+            pass
+        return
     cache = {}
 
     def ridge(i):
@@ -401,6 +417,11 @@ def _build_poly(bm_main, rings, z0, total_h, ground_z=None, mat=0, roof=None):
         if shape != "flat" and rh > 0.2 and len(rings) == 1 and len(top) == 1:
             _roof_faces(bm, list(top[0].verts), ztop, shape, rh, rmat)
             bmesh.ops.delete(bm, geom=top, context='FACES_ONLY')
+        elif roof is not None and shape == "flat" and total_h > 0 and len(rings) == 1 and len(top) == 1:  # buildings only
+            xs, ys = [p[0] for p in rings[0]], [p[1] for p in rings[0]]
+            if min(max(xs) - min(xs), max(ys) - min(ys)) > 3 * PARAPET_T + 1.0:  # real terrace: rim wall + sunken floor
+                bmesh.ops.inset_region(bm, faces=top, thickness=PARAPET_T, depth=-PARAPET_H, use_even_offset=True,
+                                       use_boundary=True)
         bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
         rel = bm_main.verts.layers.float.get("sp_rel_z") or bm_main.verts.layers.float.new("sp_rel_z")
         gz = z0 if ground_z is None else ground_z
@@ -603,8 +624,9 @@ def _build_ground(meta, data, coll):
         cols, rows, z = terr["cols"], terr["rows"], terr["z_grid"]
         dx = (terr["max_x"] - terr["min_x"]) / max(cols - 1, 1)
         dy = (terr["max_y"] - terr["min_y"]) / max(rows - 1, 1)
-        if min(z) <= 0.2:  # coastal: sea-level cells go below the sea plane so it reads as one continuous water surface
-            z = [-1.0 if v <= 0.3 else v for v in z]  # 0.85 m under the plane: no z-fighting at distance
+        coastal = min(z) <= SEA_LEVEL
+        if coastal:  # sea-level cells sink 2.5 m under the 0.0 m sea plane: terrain and water never overlap
+            z = [SEA_Z if v <= SEA_LEVEL else v for v in z]
         verts = [(terr["min_x"] + i * dx, terr["min_y"] + j * dy, z[j * cols + i])
                  for j in range(rows) for i in range(cols)]
         faces = [(j * cols + i, j * cols + i + 1, (j + 1) * cols + i + 1, (j + 1) * cols + i)
@@ -614,12 +636,12 @@ def _build_ground(meta, data, coll):
         me.update()
         _planar_uv(me, *ext)
         _new_object("SP_Terrain", me, coll, "SP_Terrain", mat)
-        if min(terr["z_grid"]) <= 0.2:  # coastal terrain: sea plane 1.2x the terrain, below -0.15 m terrain stays hidden under it
+        if coastal:  # sea plane fixed at 0.0 m, 1.2x the terrain
             cx, cy = (terr["min_x"] + terr["max_x"]) / 2, (terr["min_y"] + terr["max_y"]) / 2
             hw, hh = 0.6 * (terr["max_x"] - terr["min_x"]), 0.6 * (terr["max_y"] - terr["min_y"])
             sm = bpy.data.meshes.new("SP_Sea_Plane")
-            sm.from_pydata([(cx - hw, cy - hh, -0.15), (cx + hw, cy - hh, -0.15), (cx + hw, cy + hh, -0.15),
-                            (cx - hw, cy + hh, -0.15)], [], [(0, 1, 2, 3)])
+            sm.from_pydata([(cx - hw, cy - hh, 0.0), (cx + hw, cy - hh, 0.0), (cx + hw, cy + hh, 0.0),
+                            (cx - hw, cy + hh, 0.0)], [], [(0, 1, 2, 3)])
             sm.update()
             _new_object("SP_Sea_Plane", sm, coll, "SP_Sea_Plane", _pbr("D5_Water"))
         return
@@ -699,7 +721,7 @@ def _build_layer(meta, feats, coll, sc):
     if cat == "building":
         slots = [_pbr(n) for n in BLD_MATS]
         rl = [_norm_rings(f["rings"]) for f in feats]
-        want = bool(getattr(sc, "sp_facades", True))
+        want = bool(getattr(sc, "sp_facades", False))
         if want and len(feats) > MAX_FACADE_BUILDINGS:
             _state["warn"], want = tr("skip"), False
         party = _party_edges(rl) if want else None
@@ -748,11 +770,12 @@ def _build_layer(meta, feats, coll, sc):
                 continue
     else:
         name, col, rg = ({"green": ("SP_Green", (0.18, 0.45, 0.16, 1), 1.0)}).get(cat, (None,) * 3)
-        slots = [_pbr("D5_Water")] if cat == "water" else [_material(name or "SP_Green", col or (0.18, 0.45, 0.16, 1), rg or 1.0)]
+        slots = [_pbr("D5_Water")] if cat == "water" else [_material(name or "SP_Green", col or (0.18, 0.45, 0.16, 1), rg or 1.0),
+                                                           _pbr("D5_Sidewalk")]  # slot 1: stone park curb
         for f in feats:
             try:
-                bz = f.get("base_z", 0.0)
-                _build_poly(bm_main, f["rings"], bz, f["height"], bz, 0, None)
+                bz, skirt = f.get("base_z", 0.0), f.get("skirt_depth", 0.0)
+                _build_poly(bm_main, f["rings"], bz - skirt, f["height"] + skirt, bz, ROAD_IDX.get(f.get("kind"), 0) if cat == "green" else 0, None)
             except Exception:
                 continue
     me = bpy.data.meshes.new(tag)
@@ -1213,7 +1236,7 @@ def register():
         name="Day of year", default=datetime.date.today().timetuple().tm_yday, min=1, max=366, update=_sun_update_cb)
     bpy.types.Scene.sp_lang = P.EnumProperty(name="Language", items=(("TR", "TR", "Türkçe"), ("EN", "EN", "English")),
                                              default="TR")
-    bpy.types.Scene.sp_facades = P.BoolProperty(name="Facades", default=True)
+    bpy.types.Scene.sp_facades = P.BoolProperty(name="Facades", default=False)
     bpy.types.Scene.sp_labels = P.BoolProperty(name="Labels", default=False, update=_labels_cb)
     bpy.types.Scene.sp_verify = P.BoolProperty(name="Verify Source Colors", default=False,
                                                update=lambda self, ctx: _apply_verify(self.sp_verify))

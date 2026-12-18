@@ -12,14 +12,14 @@ import time
 
 from qgis.core import (
     NULL, Qgis, QgsCoordinateReferenceSystem, QgsCoordinateTransform, QgsFeature, QgsGeometry,
-    QgsMapRendererCustomPainterJob, QgsMapSettings, QgsPointXY, QgsProject,
-    QgsRasterLayer, QgsRectangle, QgsVectorLayer,
+    QgsApplication, QgsMapRendererCustomPainterJob, QgsMapSettings, QgsPointXY, QgsProject,
+    QgsRasterLayer, QgsRectangle, QgsTask, QgsVectorLayer,
 )
 from qgis.PyQt import sip
 from qgis.PyQt.QtCore import QSize, Qt, QTimer
 from qgis.PyQt.QtGui import QColor, QIcon, QImage, QPainter
 from qgis.PyQt.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QLabel, QMessageBox, QProgressDialog, QSpinBox,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QLabel, QMessageBox, QSpinBox,
     QVBoxLayout,
 )
 
@@ -52,7 +52,7 @@ WALK_W = {"footway": 2.0, "path": 1.6, "pedestrian": 4.0, "steps": 1.6, "track":
 BIKE_W = {"cycleway": 2.0}
 MAJOR = ("motorway", "trunk", "primary", "secondary", "tertiary", "unclassified", "residential", "living_street")
 SKIP_HW = ("proposed", "construction", "razed", "abandoned", "corridor", "elevator")
-LAMP_STEP, MAX_DASH, MAX_LAMP, MAX_ZEBRA, TILE_M = 35.0, 6000, 800, 400, 150.0
+LAMP_STEP, MAX_DASH, MAX_LAMP, MAX_ZEBRA, TILE_M = 35.0, 6000, 800, 400, 60.0
 FIELDS = {
     "buildings": "height:double&field=building_levels:double&field=roof_shape:string&field=roof_height:double"
                  "&field=material:string&field=name:string&field=building:string&field=is_part:integer"
@@ -223,6 +223,99 @@ class _Cancelled(Exception):
     pass
 
 
+def _clip_items(items, bbox, kind):
+    """Clip fetched WGS84 items to the fetch bbox so every layer (and the DEM grid built from them) shares one extent.
+    Buildings are kept whole when their centroid is inside (no sliced footprints)."""
+    w, s, e, n = bbox
+    rect = QgsGeometry.fromRect(QgsRectangle(w, s, e, n))
+    out = []
+    for it in items:
+        gt, c = it["gtype"], it["coords"]
+        if gt == "Point":
+            if w <= c[0] <= e and s <= c[1] <= n:
+                out.append(it)
+            continue
+        try:
+            if gt == "Polygon":
+                g = QgsGeometry.fromPolygonXY([[QgsPointXY(x, y) for x, y in r + [r[0]]] for r in c])
+                if kind == "buildings":
+                    cen = g.centroid()
+                    p = cen.asPoint() if not cen.isNull() else None
+                    if p is None or (w <= p.x() <= e and s <= p.y() <= n):
+                        out.append(it)
+                    continue
+            else:
+                g = QgsGeometry.fromPolylineXY([QgsPointXY(x, y) for x, y in c])
+            cg = g.makeValid().intersection(rect) if gt == "Polygon" else g.intersection(rect)
+            if cg is None or cg.isNull() or cg.isEmpty():
+                continue
+            for part in _singles(cg):
+                if gt == "Polygon" and part.type() == Qgis.GeometryType.Polygon:
+                    rings = [[(p.x(), p.y()) for p in r[:-1]] for r in part.asPolygon()]
+                    out.append(dict(it, coords=[r for r in rings if len(r) >= 3]))
+                elif gt == "LineString" and part.type() == Qgis.GeometryType.Line:
+                    out.append(dict(it, coords=[(p.x(), p.y()) for p in part.asPolyline()]))
+        except Exception:
+            out.append(it)  # never lose data because of a clip failure
+    return out
+
+
+def _singles(g):
+    """Flatten nested collections/multiparts into single-part geometries."""
+    out = []
+    for part in g.asGeometryCollection():
+        if part.isMultipart() and part.constGet().partCount() > 1:
+            out += [QgsGeometry(sub.clone()) for sub in part.constGet().parts()]
+        else:
+            out.append(part)
+    return out
+
+
+class _FetchTask(QgsTask):
+    """Background download (stdlib only, no QGIS objects touched): Overpass + parse + Terrarium DEM GeoTIFF."""
+
+    def __init__(self, bbox, kinds, want_dem, need_roads, on_done):
+        super().__init__("SpatialPulse: OSM + DEM", getattr(QgsTask, "Flag", QgsTask).CanCancel)
+        self.bbox, self.kinds, self.want_dem, self.need_roads, self.on_done = bbox, kinds, want_dem, need_roads, on_done
+        self.osm, self.roads_est, self.dem_pack, self.errors, self.cancelled = None, [], None, [], False
+        self._n = 0
+
+    def _tick(self):
+        if self.isCanceled():
+            raise _Cancelled()
+        self._n = min(99, self._n + 1)
+        self.setProgress(self._n)
+
+    def run(self):
+        try:
+            if self.kinds:
+                try:
+                    js = fetchers.fetch_overpass(fetchers.build_query(self.bbox, self.kinds), progress=self._tick)
+                    self.osm = fetchers.parse_overpass(js, self.kinds)
+                    if self.need_roads:
+                        rj = fetchers.fetch_overpass(fetchers.build_query(self.bbox, ["roads"]), progress=self._tick)
+                        self.roads_est = fetchers.parse_overpass(rj, ["roads"])["roads"]
+                except fetchers.FetchError as exc:
+                    self.errors.append("OSM download failed: %s" % exc)
+            if self.want_dem:
+                try:
+                    ww, hh, rows, mb = fetchers.fetch_terrarium(self.bbox, progress=self._tick)
+                    path = os.path.join(tempfile.gettempdir(), "spatialpulse_dem_%d.tif" % int(time.time()))
+                    self.dem_pack = fetchers.write_geotiff(path, ww, hh, rows, mb)
+                except fetchers.FetchError as exc:
+                    self.errors.append("DEM download failed: %s" % exc)
+            return True
+        except _Cancelled:
+            self.cancelled = True
+            return False
+        except Exception as exc:
+            self.errors.append("Fetch failed: %s" % exc)
+            return False
+
+    def finished(self, ok):  # main thread
+        self.on_done(ok)
+
+
 class SpatialPulsePlugin:
     def __init__(self, iface):
         self.iface = iface
@@ -237,6 +330,10 @@ class SpatialPulsePlugin:
         self._debounce.timeout.connect(self._live_export)
         self._is_updating_src = False  # lock: our own height_src write must not re-trigger the loop
         self._attr_sig = None
+        self._task = None           # running _FetchTask (QgsTask)
+        self.fetch_bbox = None      # (w, s, e, n) of the last successful fetch: exports are clipped to it
+        self._clip = None           # QgsGeometry rect (UTM) active during one export
+        self._geo = {}              # cross-layer zones of one export (asph/walk/med/park/bld_buf)
         self.reset_anchor()
 
     # ------------------------------------------------------------------ UI
@@ -266,6 +363,8 @@ class SpatialPulsePlugin:
 
     def unload(self):
         self._debounce.stop()
+        if self._task is not None and not sip.isdeleted(self._task):
+            self._task.cancel()
         self._unbind_live()
         for sig, slot in ((self.iface.currentLayerChanged, self._on_current_layer_changed),
                           (QgsProject.instance().layerWillBeRemoved, self._on_layer_removed),
@@ -521,55 +620,39 @@ class SpatialPulsePlugin:
             if ans != QMessageBox.StandardButton.Yes:
                 return False
         kinds = [k for k in want if k in fetchers.KINDS]
-        prog = QProgressDialog("Starting / Başlıyor...", "İptal / Cancel", 0, 100, self.iface.mainWindow())
-        prog.setWindowTitle("SpatialPulse")
-        prog.setWindowModality(Qt.WindowModality.WindowModal)
-        prog.setMinimumDuration(0)
-        prog.setAutoClose(False)
-        prog.setAutoReset(False)
-        state = {"n": 0}
-
-        def step(text=None, inc=1):  # UI pump + cancel check at every step (also called from the fetchers)
-            if text:
-                prog.setLabelText(text)
-            state["n"] = min(99, state["n"] + inc)
-            prog.setValue(state["n"])
-            QApplication.processEvents()
-            if prog.wasCanceled():
-                raise _Cancelled()
-
+        if self._task is not None:
+            self._msg("A download is already running / Zaten bir indirme sürüyor.", Qgis.MessageLevel.Warning)
+            return False
         fetchers.NOTES.clear()
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        osm, dem_pack, errors, counts = None, None, [], {}
-        try:  # nothing is added to the project until every download has finished (cancel = no partial layers)
-            step("OpenStreetMap (Overpass)...", 2)
-            if kinds:
-                try:
-                    js = fetchers.fetch_overpass(fetchers.build_query(bbox, kinds), progress=lambda: step(None, 1))
-                    osm = fetchers.parse_overpass(js, kinds)
-                    if "buildings" in kinds:
-                        step("Height sources / Yükseklik kaynakları...", 5)
-                        counts = self._estimate_heights(osm["buildings"], osm["roads"] if "roads" in kinds else
-                                                        self._roads_for_estimate(bbox, mode, step), mode, floors, bbox, step)
-                except fetchers.FetchError as exc:
-                    errors.append("OSM download failed: %s" % exc)
-            if "dem" in want:
-                step("AWS Terrarium DEM...", 5)
-                try:
-                    ww, hh, rows, mb = fetchers.fetch_terrarium(bbox, progress=lambda: step(None, 1))
-                    path = os.path.join(tempfile.gettempdir(), "spatialpulse_dem_%d.tif" % int(time.time()))
-                    dem_pack = fetchers.write_geotiff(path, ww, hh, rows, mb)
-                except fetchers.FetchError as exc:
-                    errors.append("DEM download failed: %s" % exc)
-            step("Layers / Katmanlar...", 5)
+        need_roads = "buildings" in kinds and "roads" not in kinds and mode == 1  # road classes for the urban estimate
+        task = _FetchTask(bbox, kinds, "dem" in want, need_roads,
+                          lambda ok, t=None: self._fetch_done(self._task, ok, bbox, kinds, mode, floors))
+        self._task = task
+        self._msg("Downloading in background (see QGIS task manager) / Arka planda indiriliyor...")
+        QgsApplication.taskManager().addTask(task)
+        return True
+
+    def _fetch_done(self, task, ok, bbox, kinds, mode, floors):
+        """Main thread, after the QgsTask finished: build SP_* layers only if everything succeeded (no partials)."""
+        self._task = None
+        errors = list(task.errors)
+        if task.cancelled or (not ok and not errors):
+            self._msg("Download cancelled - nothing was added. / İptal edildi.", Qgis.MessageLevel.Warning)
+            return
+        counts = {}
+        try:
+            osm = task.osm
             if osm is not None:
+                if "buildings" in kinds:
+                    counts = self._estimate_heights(osm["buildings"], osm["roads"] if "roads" in kinds else task.roads_est,
+                                                    mode, floors, bbox, lambda *a, **k: None)
                 names = {"buildings": "SP_Buildings", "roads": "SP_Roads", "trees": "SP_Trees",
                          "parks": "SP_Parks", "water": "SP_Water"}
                 gt = {"buildings": "Polygon", "roads": "LineString", "trees": "Point", "parks": "Polygon",
                       "water": "Polygon"}
                 made = []
                 for k in kinds:
-                    items = osm[k]
+                    items = _clip_items(osm[k], bbox, k)  # every layer shares exactly the selected bbox
                     if k == "water":  # rivers/streams are lines: separate layer, buffered at export time
                         lines = [i for i in items if i["gtype"] == "LineString"]
                         items = [i for i in items if i["gtype"] == "Polygon"]
@@ -579,11 +662,12 @@ class SpatialPulsePlugin:
                         made.append((self._make_layer(k, gt[k], names[k], items), k))
                 for lyr, k in made:
                     self._add_layer(lyr, k)
+                self.fetch_bbox = bbox
                 self._msg("OSM downloaded (%s)%s." % (", ".join("%s:%d" % (k, len(osm[k])) for k in kinds),
                           (" heights: " + ", ".join("%s=%d" % kv for kv in sorted(counts.items()))) if counts else ""),
                           Qgis.MessageLevel.Success)
-            if dem_pack:
-                dem = QgsRasterLayer(dem_pack, "SP_Auto_DEM")
+            if task.dem_pack:
+                dem = QgsRasterLayer(task.dem_pack, "SP_Auto_DEM")
                 if dem.isValid():
                     proj = QgsProject.instance()
                     for old in proj.mapLayersByName("SP_Auto_DEM"):
@@ -592,28 +676,11 @@ class SpatialPulsePlugin:
                     self._msg("AWS Terrarium DEM added (SP_Auto_DEM).", Qgis.MessageLevel.Success)
                 else:
                     errors.append("DEM GeoTIFF could not be loaded")
-        except _Cancelled:
-            self._msg("Download cancelled - nothing was added. / İptal edildi.", Qgis.MessageLevel.Warning)
-            return False
         except Exception as exc:  # never crash QGIS
             self._msg("Fetch failed: %s" % exc, Qgis.MessageLevel.Critical)
-            return False
-        finally:
-            QApplication.restoreOverrideCursor()
-            prog.close()
+            return
         for text in errors + list(fetchers.NOTES):
             self._msg(text, Qgis.MessageLevel.Warning)
-        return True
-
-    def _roads_for_estimate(self, bbox, mode, step):
-        """Mode 1 needs neighbouring road classes even when the user did not tick roads: one small extra query."""
-        if mode != 1:
-            return []
-        try:
-            js = fetchers.fetch_overpass(fetchers.build_query(bbox, ["roads"]), progress=lambda: step(None, 0))
-            return fetchers.parse_overpass(js, ["roads"])["roads"]
-        except fetchers.FetchError:
-            return []
 
     # ------------------------------------------------------------ public API
     def send_to_blender(self):
@@ -754,7 +821,7 @@ class SpatialPulsePlugin:
                             continue
                         items.append({"f": f, "lines": lines})
                         r = g.boundingBox()
-                        r.grow(15.0)
+                        r.grow(0.0 if self._clip is not None else 15.0)
                         bbox = QgsRectangle(r) if bbox is None else bbox.combineExtentWith(r) or bbox
                         continue
                     g = _buf(g, 3.0, flat=False)  # waterway centre line -> ribbon
@@ -815,6 +882,10 @@ class SpatialPulsePlugin:
     def _emit_geom(self, out, fid, geom, base_off, height, dem, ax, ay, tile, skirt=None, **extra):
         if geom is None or geom.isNull() or geom.isEmpty():
             return
+        if self._clip is not None:  # shared fetch bbox
+            geom = geom.intersection(self._clip)
+            if geom is None or geom.isNull() or geom.isEmpty():
+                return
         parts = [geom]
         if tile and dem is not None:  # per-tile DEM level so long roads follow the terrain
             bb = geom.boundingBox()
@@ -862,18 +933,20 @@ class SpatialPulsePlugin:
                 for p in pts:
                     vkeys.setdefault((round(p.x() * 2), round(p.y() * 2)), set()).add(n)
         asph = _unary(asphalt)
-        self._emit_geom(out, "asph", asph, 0.12, 0.06, dem, ax, ay, True, skirt=0.4, kind="asphalt")
+        self._emit_geom(out, "asph", asph, fetchers.Z_OFF["asphalt"], 0.0, dem, ax, ay, True, skirt=0.4, kind="asphalt")
         sw = _unary(side)
         if sw is not None and asph is not None:
             sw = sw.difference(asph)
-        self._emit_geom(out, "walk", sw, 0.12, 0.18, dem, ax, ay, True, skirt=0.4, kind="sidewalk")
+        self._emit_geom(out, "walk", sw, fetchers.Z_OFF["sidewalk"], 0.0, dem, ax, ay, True, skirt=0.4, kind="sidewalk")
         bk = _unary(bike)
         if bk is not None and asph is not None:
             bk = bk.difference(asph)
-        self._emit_geom(out, "bike", bk, 0.12, 0.08, dem, ax, ay, True, skirt=0.4, kind="bike")
+        self._emit_geom(out, "bike", bk, fetchers.Z_OFF["bike"], 0.0, dem, ax, ay, True, skirt=0.4, kind="bike")
+        self._geo.update(asph=asph, walk=_unary([g for g in (sw, bk) if g is not None]))
+        medians = []
 
         dashes = zebra = 0
-        lamps = []
+        lamps, zblocks = [], {}
         for n, (qg, pts, width, major, ow) in enumerate(infos):
             L = qg.length()
             # vertices shared with another road = junction nodes
@@ -882,6 +955,37 @@ class SpatialPulsePlugin:
             def near_j(pt, r):
                 return any(math.hypot(pt.x() - j.x(), pt.y() - j.y()) < r for j in jn)
 
+            if major and width >= 5.5 and L > 12.0:  # crosswalk: 3.5 m behind the junction mouth, straight section only
+                for at_end, end in ((False, pts[0]), (True, pts[-1])):
+                    others = vkeys.get((round(end.x() * 2), round(end.y() * 2)), set()) - {n}
+                    if not others or zebra >= MAX_ZEBRA:
+                        continue
+                    span = fetchers.zebra_span(L, max(infos[m][2] for m in others) / 2.0, at_end)
+                    if span is None:
+                        continue
+                    pa, pb, pc = (qg.interpolate(d).asPoint() for d in (span[0], (span[0] + span[1]) / 2.0, span[1]))
+                    v1, v2 = (pb.x() - pa.x(), pb.y() - pa.y()), (pc.x() - pb.x(), pc.y() - pb.y())
+                    l1, l2 = math.hypot(*v1), math.hypot(*v2)
+                    if l1 < 0.5 or l2 < 0.5 or (v1[0] * v2[0] + v1[1] * v2[1]) / (l1 * l2) < 0.99:
+                        continue  # bend inside the block: no crosswalk
+                    ux, uy = (pc.x() - pa.x()) / (l1 + l2), (pc.y() - pa.y()) / (l1 + l2)
+                    lane = _buf(qg, width / 2.0 - 0.3)
+                    stripes = []
+                    for k, off in enumerate(fetchers.zebra_offsets(width)):
+                        rp = _rect_poly(pb.x() - uy * off, pb.y() + ux * off, ux, uy, fetchers.ZEBRA_LEN / 2.0,
+                                        fetchers.STRIPE_W / 2.0)
+                        cut = QgsGeometry.fromPolygonXY([rp[0] + [rp[0][0]]]).intersection(lane)
+                        if cut is None or cut.isEmpty() or cut.area() < 0.8 * fetchers.ZEBRA_LEN * fetchers.STRIPE_W:
+                            stripes = []
+                            break  # narrow/odd intersection: no crossing at all
+                        stripes.append((k, cut))
+                    if len(stripes) < 3:
+                        continue
+                    for k, cut in stripes:
+                        self._emit_geom(out, "zeb%d_%d_%d" % (n, zebra, k), cut, fetchers.Z_OFF["marking"], 0.0, dem, ax, ay,
+                                        False, skirt=0.02, kind="crosswalk")
+                    zblocks.setdefault(n, []).append(span)
+                    zebra += 1
             if major and width >= 11.0 and not ow and L > 30.0:  # median, cut open at junctions
                 try:
                     sub = QgsGeometry(qg.constGet().curveSubstring(5.0, L - 5.0))
@@ -889,7 +993,8 @@ class SpatialPulsePlugin:
                     cuts = _unary([QgsGeometry.fromPointXY(j).buffer(width / 2.0 + 6.0, 8) for j in jn])
                     if cuts is not None:
                         med = med.difference(cuts)
-                    self._emit_geom(out, "med%d" % n, med, 0.12, 0.22, dem, ax, ay, False, skirt=0.4, kind="median")
+                    medians.append(med)
+                    self._emit_geom(out, "med%d" % n, med, fetchers.Z_OFF["median"], 0.0, dem, ax, ay, False, skirt=0.4, kind="median")
                 except Exception:
                     pass
             elif major and width >= 5.5 and not ow and L > 10.0:  # dashed centre line
@@ -900,30 +1005,15 @@ class SpatialPulsePlugin:
                         d += 9.0
                         continue
                     a, b = ga.asPoint(), gb.asPoint()
-                    if not near_j(a, width / 2.0 + 4.0):
+                    if not near_j(a, width / 2.0 + 4.0) and not any(z0 - 2.0 <= d <= z1 + 2.0 for z0, z1 in zblocks.get(n, ())):
                         dx, dy = b.x() - a.x(), b.y() - a.y()
                         ln = math.hypot(dx, dy) or 1.0
                         self._emit(out, "dash%d_%d" % (n, dashes),
                                    _rect_poly((a.x() + b.x()) / 2, (a.y() + b.y()) / 2, dx / ln, dy / ln, 1.5, 0.075),
-                                   0.19, 0.012, dem, ax, ay, kind="marking")
+                                   fetchers.Z_OFF["marking"], 0.0, dem, ax, ay, skirt=0.02, kind="marking")
                         dashes += 1
                     d += 9.0
             if major and width >= 5.5 and L > 16.0:
-                for end, dist in ((pts[0], 6.0), (pts[-1], L - 6.0)):
-                    if len(vkeys.get((round(end.x() * 2), round(end.y() * 2)), ())) > 1 and zebra < MAX_ZEBRA:
-                        c = qg.interpolate(dist).asPoint()
-                        c2 = qg.interpolate(dist + 0.5).asPoint()
-                        dx, dy = c2.x() - c.x(), c2.y() - c.y()
-                        ln = math.hypot(dx, dy) or 1.0
-                        ux, uy = dx / ln, dy / ln
-                        k, off = 0, -(width / 2.0 - 0.8)
-                        while off <= width / 2.0 - 0.8 and k < 24:
-                            self._emit(out, "zeb%d_%d_%d" % (n, zebra, k),
-                                       _rect_poly(c.x() - uy * off, c.y() + ux * off, ux, uy, 1.5, 0.25),
-                                       0.19, 0.012, dem, ax, ay, kind="crosswalk")
-                            off += 1.0
-                            k += 1
-                        zebra += 1
                 d, side_sign = LAMP_STEP * 0.5, 1.0
                 while d < L - 5.0 and len(lamps) < MAX_LAMP:
                     c, c2 = qg.interpolate(d).asPoint(), qg.interpolate(d + 0.5).asPoint()
@@ -931,18 +1021,49 @@ class SpatialPulsePlugin:
                     ln = math.hypot(dx, dy) or 1.0
                     off = (width / 2.0 + 1.2) * side_sign
                     p = QgsPointXY(c.x() - dy / ln * off, c.y() + dx / ln * off)
-                    if not near_j(p, width / 2.0 + 5.0):
+                    if not near_j(p, width / 2.0 + 5.0) and self._zone_ok(QgsGeometry.fromPointXY(p), sw, asph):
                         z = dem.z(p.x(), p.y()) if dem else None
                         lamps.append([round(p.x() - ax, 3), round(p.y() - ay, 3), round(z if z is not None else 0.0, 2),
                                       round(math.atan2(c.y() - p.y(), c.x() - p.x()), 3)])  # arm faces the road
                     d += LAMP_STEP
                     side_sign = -side_sign
+        self._geo["med"] = _unary(medians)
         if lamps:
             out.append({"id": "lamps", "kind": "lamp", "height": 0.0, "base_z": 0.0, "skirt_depth": 0.0,
                         "rings": [], "points": lamps})
 
+    def _zone_ok(self, pt, walk, asph):
+        """Lamp/tree rule (fetchers.furniture_ok): walkable zone only, not on asphalt, >= 1.5 m from buildings."""
+        geo, med = self._geo, self._geo.get("med")
+        if walk is None and geo.get("walk") is None and geo.get("park") is None and med is None:
+            in_walk = None
+        else:
+            in_walk = any(g is not None and g.contains(pt) for g in (walk if walk is not None else geo.get("walk"), med, geo.get("park")))
+        in_asph = asph is not None and asph.contains(pt) and not (med is not None and med.contains(pt))
+        bld = geo.get("bld_buf")
+        return fetchers.furniture_ok(in_walk, in_asph, 0.0 if (bld is not None and bld.contains(pt)) else 1e9)
+
+    def _green_features(self, prep, dem, ax, ay, out):
+        """Parks: net polygons (roads/sidewalks/buildings cut out) at DEM+0.14 with a 0.35 m, +0.18 stone curb."""
+        park = _unary([it["g"] for it in prep["items"]])
+        if park is None:
+            return
+        cut = _unary([g for g in (self._geo.get("asph"), self._geo.get("walk"), self._geo.get("bld")) if g is not None])
+        if cut is not None:
+            park = park.difference(cut)
+        if park is None or park.isEmpty():
+            return
+        self._geo["park"] = park
+        inner = park.buffer(-0.35, 4)
+        curb = park.difference(inner) if inner is not None and not inner.isEmpty() else None
+        self._emit_geom(out, "park", park, fetchers.Z_OFF["park"], 0.0, dem, ax, ay, True, skirt=0.4, kind="park")
+        self._emit_geom(out, "curb", curb, fetchers.Z_OFF["curb"], 0.0, dem, ax, ay, True, skirt=0.4, kind="curb")
+
     def _layer_features(self, prep, dem, ax, ay):
         cat, fmap, out = prep["category"], prep["fmap"], []
+        if cat == "green":
+            self._green_features(prep, dem, ax, ay, out)
+            return out
         if cat == "road":
             self._road_features(prep, dem, ax, ay, out)
             return out
@@ -955,10 +1076,13 @@ class SpatialPulsePlugin:
                     cyp = "needle" in sp or "cupress" in sp or "cypress" in sp or "pinus" in sp
                     plist = []
                     for p in it["pts"]:
+                        if not self._zone_ok(QgsGeometry.fromPointXY(p), None, self._geo.get("asph")):
+                            continue
                         z = dem.z(p.x(), p.y()) if dem else None
                         plist.append([round(p.x() - ax, 3), round(p.y() - ay, 3), round(z if z is not None else 0.0, 2)])
-                    out.append({"id": str(f.id()), "height": 0.0, "base_z": 0.0, "skirt_depth": 0.0,
-                                "rings": [], "points": plist, "species": "cypress" if cyp else "broadleaf"})
+                    if plist:
+                        out.append({"id": str(f.id()), "height": 0.0, "base_z": 0.0, "skirt_depth": 0.0,
+                                    "rings": [], "points": plist, "species": "cypress" if cyp else "broadleaf"})
                     continue
                 if cat == "building":
                     h, on_top = self._num(f, fmap, HEIGHT_KEYS), False
@@ -1011,7 +1135,17 @@ class SpatialPulsePlugin:
             self.utm = utm_crs_for(centres[0].y(), centres[0].x())
         utm = self.utm
 
+        self._geo = {}
+        self._clip = None
+        if self.fetch_bbox and all(l.customProperty("sp_kind") for l, _ in pairs):
+            w, s_, e, n = self.fetch_bbox
+            self._clip = QgsGeometry.fromRect(QgsCoordinateTransform(wgs, utm, proj).transformBoundingBox(QgsRectangle(w, s_, e, n)))
         preps = [p for p in (self._prepare(l, s) for l, s in pairs) if p["items"] and p["bbox"] is not None]
+        rank = {"building": 0, "road": 1, "green": 2, "water": 3, "tree": 4}  # zones first: parks/lamps/trees need them
+        preps.sort(key=lambda p: rank.get(p["category"], 3))
+        bg = _unary([it["g"] for p in preps if p["category"] == "building" for it in p["items"]])
+        if bg is not None:
+            self._geo["bld"], self._geo["bld_buf"] = bg, bg.buffer(fetchers.FURNITURE_BUILDING_GAP, 4)
         if not preps:
             self._msg("No exportable geometry in the selected layer(s).", Qgis.MessageLevel.Warning)
             return

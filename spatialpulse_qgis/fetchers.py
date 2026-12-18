@@ -519,3 +519,40 @@ def should_mark_verified(changed_names, current_src, locked):
         return False
     names = {str(n).lower() for n in changed_names}
     return bool(names & set(HEIGHT_EDIT_FIELDS + FLOOR_EDIT_FIELDS))
+
+
+# ------------------------------------------------------------ v3.5 layer / crossing rules (pure, unit-tested)
+# Z of each TOP surface above the DEM (m). Strict stack: terrain < asphalt < markings < park < sidewalk < curb.
+Z_OFF = {"asphalt": 0.04, "marking": 0.065, "park": 0.14, "sidewalk": 0.16, "bike": 0.16, "median": 0.16, "curb": 0.18}
+SEA_LEVEL, SEA_Z = 0.15, -2.5  # DEM cells <= SEA_LEVEL are pressed to SEA_Z; the water plane stays at 0.0 (Blender side)
+ZEBRA_SETBACK, STRIPE_W, STRIPE_PITCH, ZEBRA_LEN = 3.5, 0.5, 1.0, 3.0
+FURNITURE_BUILDING_GAP = 1.5
+
+
+def zebra_offsets(width):
+    """Centre offsets (m) of 0.50 m stripes / 0.50 m gaps across a road of this width; [] when too narrow."""
+    half = width / 2.0 - 0.35 - STRIPE_W / 2.0
+    if width < 5.5 or half < STRIPE_PITCH:
+        return []
+    n = int(half // STRIPE_PITCH)
+    return [k * STRIPE_PITCH for k in range(-n, n + 1)]
+
+
+def zebra_span(seg_len, mouth, at_end):
+    """Along-segment (d_start, d_end) of a crossing block whose near edge is ZEBRA_SETBACK behind the junction mouth.
+    at_end: junction is at the segment end (else the start). None if the segment is too short to hold it."""
+    near = mouth + ZEBRA_SETBACK
+    if seg_len < near + ZEBRA_LEN + 2.0:
+        return None
+    return (seg_len - near - ZEBRA_LEN, seg_len - near) if at_end else (near, near + ZEBRA_LEN)
+
+
+def sea_depress(z):
+    """Coastal DEM: every cell at/under SEA_LEVEL goes to SEA_Z so the 0.0 m sea plane never touches terrain."""
+    return [SEA_Z if v <= SEA_LEVEL else v for v in z]
+
+
+def furniture_ok(in_walkable, in_asphalt, dist_building):
+    """Lamp/tree rule: on sidewalk/median/park only, never on asphalt/crossing, >= 1.5 m from any building.
+    in_walkable=None means the batch has no sidewalk/park polygons (zone test skipped)."""
+    return (in_walkable is not False) and not in_asphalt and dist_building >= FURNITURE_BUILDING_GAP
