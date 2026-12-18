@@ -25,7 +25,8 @@ Repo: QGIS -> Blender köprüsü (`spatialpulse_qgis/` PyQGIS eklentisi, `spatia
 
 ## 5. Geometri sözleşmesi (v3.5)
 - Z üst yüzeyleri (DEM üstü): asfalt 0.04 < çizgi/zebra 0.065 < park 0.14 < kaldırım/bisiklet/refüj 0.16 < bordür 0.18 (`fetchers.Z_OFF`).
-- Deniz: DEM <= 0.15 m hücreler -2.5 m; `SP_Sea_Plane` 0.0 m. Cephe detayı (pencere/balkon) varsayılan KAPALI.
+- Deniz: ayrı düzlem YOK. DEM <= 0.10 m hücreler 0.0'a düzleşir ve aynı arazi mesh'inde `D5_Water` slotunu alır. DEM ızgarası ~10 m, >= 64x64. Cephe detayı varsayılan KAPALI.
+- Bina: taban = min(köşe DEM) + 1.5 m temel eteği. Yol/kaldırım/park/bordür/zebra arazi üçgenlerine giydirilir (`follow`, Blender `_make_zfn`). Yükseklik 3..120 m (USER_VERIFIED hariç). Ağaç/lamba z = DEM + 0.16, template origin tabanda.
 - Düz çatı: 0.35 m parapet + 0.25 m teras girintisi (yalnız binalar). Zebra: kavşak ağzından 3.5 m geride, 0.5/0.5 şerit, dar/bozuk kesişimde üretme.
 - Lamba/ağaç: yalnız kaldırım/refüj/park, asfalt/zebra/bina(<1.5 m) dışı. Tüm katmanlar seçili bbox'a kırpılır (binalar centroid ile).
 - İndirme `QgsTask` ile arka planda; QGIS nesnelerine yalnızca ana iş parçacığında dokun.

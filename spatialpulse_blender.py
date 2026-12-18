@@ -24,7 +24,7 @@ from mathutils import Matrix, Vector
 
 BRIDGE_JSON = os.path.join(tempfile.gettempdir(), "spatialpulse_bridge.json")
 BRIDGE_PNG = os.path.join(tempfile.gettempdir(), "spatialpulse_basemap.png")
-SEA_LEVEL, SEA_Z, PARAPET_H, PARAPET_T = 0.15, -2.5, 0.35, 0.25  # mirrors fetchers.SEA_*; flat-roof parapet
+SEA_LEVEL, PARAPET_H, PARAPET_T, FOLLOW_STEP = 0.10, 0.35, 0.25, 8.0  # SEA_LEVEL mirrors fetchers.SEA_LEVEL
 COLL = "SpatialPulse_Import"
 SUN = "SpatialPulse_Sun"
 TREE_TPL = "_SP_Tree_Broadleaf"
@@ -50,7 +50,7 @@ ROOF_MAP = {"gabled": "gabled", "gambrel": "gabled", "mansard": "hipped", "saltb
             "half-hipped": "hipped", "pyramidal": "pyramidal", "dome": "pyramidal", "flat": "flat"}
 
 _state = {"auto": False, "last_ts": 0.0, "last_mtime": 0.0, "importing": False,
-          "lat": DEFAULT_LAT, "lon": DEFAULT_LON, "warn": "", "labels": 0}
+          "lat": DEFAULT_LAT, "lon": DEFAULT_LON, "warn": "", "labels": 0, "zfn": None}
 
 # ----------------------------------------------------------------- TR | EN
 _T = {
@@ -362,7 +362,7 @@ def _roof_faces(bm, loop, ztop, shape, rh, mat):
                 pass
 
 
-def _build_poly(bm_main, rings, z0, total_h, ground_z=None, mat=0, roof=None):
+def _build_poly(bm_main, rings, z0, total_h, ground_z=None, mat=0, roof=None, zfn=None, z_off=0.0):
     """Isolated bmesh: triangle_fill -> drop courtyard triangles -> dissolve -> extrude (+roof) -> into bm_main.
     roof = (shape, roof_height, roof_material) or None (flat top gets the roof material too)."""
     rings = [r for r in (_clean_ring(r) for r in rings) if len(r) >= 3]
@@ -402,6 +402,34 @@ def _build_poly(bm_main, rings, z0, total_h, ground_z=None, mat=0, roof=None):
         if not bm.faces:
             return
         bmesh.ops.dissolve_limit(bm, angle_limit=0.01745, verts=bm.verts, edges=bm.edges)
+        if zfn is not None:  # drape: refine to <= FOLLOW_STEP edges, top = terrain(x, y) + z_off, slab hangs down total_h
+            bmesh.ops.triangulate(bm, faces=list(bm.faces))
+            for _ in range(6):
+                long_e = [e for e in bm.edges if e.calc_length() > FOLLOW_STEP]
+                if not long_e:
+                    break
+                bmesh.ops.subdivide_edges(bm, edges=long_e, cuts=1, use_grid_fill=True)
+                bmesh.ops.triangulate(bm, faces=list(bm.faces))
+            for v in bm.verts:
+                v.co.z = zfn(v.co.x, v.co.y) + z_off
+            ext = bmesh.ops.extrude_face_region(bm, geom=list(bm.faces))
+            bmesh.ops.translate(bm, vec=Vector((0.0, 0.0, -total_h)),
+                                verts=[g for g in ext["geom"] if isinstance(g, bmesh.types.BMVert)])
+            for f in bm.faces:
+                f.material_index = mat
+            bmesh.ops.recalc_face_normals(bm, faces=list(bm.faces))
+            rel = bm_main.verts.layers.float.get("sp_rel_z") or bm_main.verts.layers.float.new("sp_rel_z")
+            vmap = {}
+            for v in bm.verts:
+                nv = bm_main.verts.new(v.co)
+                nv[rel] = 0.0
+                vmap[v] = nv
+            for f in bm.faces:
+                try:
+                    bm_main.faces.new([vmap[v] for v in f.verts]).material_index = f.material_index
+                except ValueError:
+                    pass
+            return
         for v in bm.verts:
             v.co.z = z0
         ext = bmesh.ops.extrude_face_region(bm, geom=list(bm.faces))
@@ -620,30 +648,30 @@ def _build_ground(meta, data, coll):
     if terr:
         _remove_objects("SP_Terrain")
         _remove_objects("SP_Basemap")
-        _remove_objects("SP_Sea_Plane")
+        _remove_objects("SP_Sea_Plane")  # v3.5: water is a material slot of the terrain mesh itself
         cols, rows, z = terr["cols"], terr["rows"], terr["z_grid"]
         dx = (terr["max_x"] - terr["min_x"]) / max(cols - 1, 1)
         dy = (terr["max_y"] - terr["min_y"]) / max(rows - 1, 1)
-        coastal = min(z) <= SEA_LEVEL
-        if coastal:  # sea-level cells sink 2.5 m under the 0.0 m sea plane: terrain and water never overlap
-            z = [SEA_Z if v <= SEA_LEVEL else v for v in z]
+        z = [0.0 if v <= SEA_LEVEL else v for v in z]  # sea cells flattened to exactly 0.0 m
         verts = [(terr["min_x"] + i * dx, terr["min_y"] + j * dy, z[j * cols + i])
                  for j in range(rows) for i in range(cols)]
-        faces = [(j * cols + i, j * cols + i + 1, (j + 1) * cols + i + 1, (j + 1) * cols + i)
-                 for j in range(rows - 1) for i in range(cols - 1)]
+        faces, water = [], []
+        for j in range(rows - 1):  # explicit triangles a-b-c / a-c-d: _make_zfn samples the very same planes
+            for i in range(cols - 1):
+                a, b, c, d = j * cols + i, j * cols + i + 1, (j + 1) * cols + i + 1, (j + 1) * cols + i
+                for tri in ((a, b, c), (a, c, d)):
+                    faces.append(tri)
+                    water.append(1 if all(z[k] == 0.0 for k in tri) else 0)
         me = bpy.data.meshes.new("SP_Terrain")
         me.from_pydata(verts, [], faces)
         me.update()
+        me.materials.append(mat)
+        me.materials.append(_pbr("D5_Water"))
+        me.polygons.foreach_set("material_index", water)
         _planar_uv(me, *ext)
-        _new_object("SP_Terrain", me, coll, "SP_Terrain", mat)
-        if coastal:  # sea plane fixed at 0.0 m, 1.2x the terrain
-            cx, cy = (terr["min_x"] + terr["max_x"]) / 2, (terr["min_y"] + terr["max_y"]) / 2
-            hw, hh = 0.6 * (terr["max_x"] - terr["min_x"]), 0.6 * (terr["max_y"] - terr["min_y"])
-            sm = bpy.data.meshes.new("SP_Sea_Plane")
-            sm.from_pydata([(cx - hw, cy - hh, 0.0), (cx + hw, cy - hh, 0.0), (cx + hw, cy + hh, 0.0),
-                            (cx - hw, cy + hh, 0.0)], [], [(0, 1, 2, 3)])
-            sm.update()
-            _new_object("SP_Sea_Plane", sm, coll, "SP_Sea_Plane", _pbr("D5_Water"))
+        ob = _new_object("SP_Terrain", me, coll, "SP_Terrain")
+        ob["sp_cols"], ob["sp_rows"] = cols, rows
+        ob["sp_bounds"] = (terr["min_x"], terr["min_y"], terr["max_x"], terr["max_y"])
         return
     terrain = bpy.data.objects.get("SP_Terrain")
     if terrain is not None:
@@ -651,13 +679,14 @@ def _build_ground(meta, data, coll):
         x0, y0, w, h = ext
         covers = (min(v.x for v in vs) <= x0 + 1.0 and max(v.x for v in vs) >= x0 + w - 1.0 and
                   min(v.y for v in vs) <= y0 + 1.0 and max(v.y for v in vs) >= y0 + h - 1.0)
-        if covers:  # keep existing DEM; UVs follow the (possibly larger) extent
+        if covers and terrain.get("sp_cols"):  # keep existing DEM; UVs follow the (possibly larger) extent
             _planar_uv(terrain.data, *ext)
             if terrain.data.materials:
                 terrain.data.materials[0] = mat
             return
         _remove_objects("SP_Terrain")  # extent outgrew the old DEM: fall back to a flat ground plane
         _remove_objects("SP_Sea_Plane")
+        _state["zfn"] = None
     _remove_objects("SP_Basemap")
     x0, y0, w, h = ext
     me = bpy.data.meshes.new("SP_Basemap")
@@ -666,6 +695,26 @@ def _build_ground(meta, data, coll):
     me.update()
     _planar_uv(me, *ext)
     _new_object("SP_Basemap", me, coll, "SP_Basemap", mat)
+
+
+def _make_zfn():
+    """terrain(x, y) sampler over SP_Terrain's own triangles (a-b-c / a-c-d); 0.0 when there is no terrain."""
+    ob = bpy.data.objects.get("SP_Terrain")
+    if ob is None or not ob.get("sp_cols"):
+        return lambda x, y: 0.0
+    cols, rows = int(ob["sp_cols"]), int(ob["sp_rows"])
+    x0, y0, x1, y1 = ob["sp_bounds"]
+    zs = [v.co.z for v in ob.data.vertices]
+    dx, dy = (x1 - x0) / max(cols - 1, 1) or 1.0, (y1 - y0) / max(rows - 1, 1) or 1.0
+
+    def zfn(x, y):
+        u = min(max((x - x0) / dx, 0.0), cols - 1.000001)
+        v = min(max((y - y0) / dy, 0.0), rows - 1.000001)
+        i, j = int(u), int(v)
+        fx, fy = u - i, v - j
+        za, zb, zc, zd = zs[j * cols + i], zs[j * cols + i + 1], zs[(j + 1) * cols + i + 1], zs[(j + 1) * cols + i]
+        return za + fx * (zb - za) + fy * (zc - zb) if fx >= fy else za + fx * (zc - zd) + fy * (zd - za)
+    return zfn
 
 
 def _link_instance(coll, tag, name, tpl, loc, scale=1.0, rot=0.0):
@@ -765,7 +814,8 @@ def _build_layer(meta, feats, coll, sc):
             try:
                 bz, skirt = f.get("base_z", 0.0), f.get("skirt_depth", 0.0)
                 _build_poly(bm_main, f["rings"], bz - skirt, f["height"] + skirt, bz,
-                            ROAD_IDX.get(f.get("kind", "asphalt"), 0), None)
+                            ROAD_IDX.get(f.get("kind", "asphalt"), 0), None,
+                            zfn=_state["zfn"] if f.get("follow") else None, z_off=bz)
             except Exception:
                 continue
     else:
@@ -775,7 +825,8 @@ def _build_layer(meta, feats, coll, sc):
         for f in feats:
             try:
                 bz, skirt = f.get("base_z", 0.0), f.get("skirt_depth", 0.0)
-                _build_poly(bm_main, f["rings"], bz - skirt, f["height"] + skirt, bz, ROAD_IDX.get(f.get("kind"), 0) if cat == "green" else 0, None)
+                _build_poly(bm_main, f["rings"], bz - skirt, f["height"] + skirt, bz, ROAD_IDX.get(f.get("kind"), 0) if cat == "green" else 0, None,
+                            zfn=_state["zfn"] if f.get("follow") else None, z_off=bz)
             except Exception:
                 continue
     me = bpy.data.meshes.new(tag)
@@ -856,6 +907,7 @@ def do_import(focus=False):
             coll = _collection()
         coll["sp_anchor"] = anchor
         _build_ground(meta, data, coll)
+        _state["zfn"] = _make_zfn()
         objs = []
         for layer in layers:
             objs += _build_layer(layer["meta"], layer["features"], coll, bpy.context.scene)

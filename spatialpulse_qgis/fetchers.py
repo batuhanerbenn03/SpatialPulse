@@ -21,6 +21,7 @@ OVERPASS_MIRRORS = (
     "https://overpass.private.coffee/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
 )
+OSM_TILE_URL = "https://tile.openstreetmap.org/{z}/{x}/{y}.png"
 TERRARIUM_URL = "https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png"
 NODATA = -9999.0
 KINDS = ("buildings", "roads", "trees", "parks", "water")
@@ -490,16 +491,16 @@ def decide_height(osm_height, osm_levels, mode, manual_floors=5, dsm_height=None
     """-> (height_m or None, height_src). height None = 'derive from the OSM attributes' (levels roof-on-top)."""
     osm_height = _num(osm_height)
     if osm_height is not None:
-        return osm_height, "OSM_REAL"
+        return clamp_height(osm_height, "OSM_REAL"), "OSM_REAL"
     if osm_levels is not None:
         return None, "OSM_REAL"
     if mode == 2:
         return 6.0, "DEFAULT_6M"
     if mode == 3:
-        return manual_floors * 3.0, "MANUAL"
+        return clamp_height(manual_floors * 3.0, "MANUAL"), "MANUAL"
     if dsm_height is not None and 2.0 <= dsm_height <= 300.0:
-        return float(dsm_height), "SAT_GHSL_DSM"
-    return urban_estimate(area_m2, road_class), "URBAN_EST"
+        return clamp_height(float(dsm_height), "SAT_GHSL_DSM"), "SAT_GHSL_DSM"
+    return clamp_height(urban_estimate(area_m2, road_class), "URBAN_EST"), "URBAN_EST"
 
 
 def decide_shape_src(roof_shape, height_src):
@@ -524,7 +525,8 @@ def should_mark_verified(changed_names, current_src, locked):
 # ------------------------------------------------------------ v3.5 layer / crossing rules (pure, unit-tested)
 # Z of each TOP surface above the DEM (m). Strict stack: terrain < asphalt < markings < park < sidewalk < curb.
 Z_OFF = {"asphalt": 0.04, "marking": 0.065, "park": 0.14, "sidewalk": 0.16, "bike": 0.16, "median": 0.16, "curb": 0.18}
-SEA_LEVEL, SEA_Z = 0.15, -2.5  # DEM cells <= SEA_LEVEL are pressed to SEA_Z; the water plane stays at 0.0 (Blender side)
+SEA_LEVEL = 0.10  # DEM cells <= this are sea: flattened to 0.0 m and given D5_Water INSIDE the terrain mesh (no separate plane)
+FOUNDATION_SKIRT, HEIGHT_MIN, HEIGHT_MAX = 1.5, 3.0, 120.0
 ZEBRA_SETBACK, STRIPE_W, STRIPE_PITCH, ZEBRA_LEN = 3.5, 0.5, 1.0, 3.0
 FURNITURE_BUILDING_GAP = 1.5
 
@@ -547,9 +549,51 @@ def zebra_span(seg_len, mouth, at_end):
     return (seg_len - near - ZEBRA_LEN, seg_len - near) if at_end else (near, near + ZEBRA_LEN)
 
 
-def sea_depress(z):
-    """Coastal DEM: every cell at/under SEA_LEVEL goes to SEA_Z so the 0.0 m sea plane never touches terrain."""
-    return [SEA_Z if v <= SEA_LEVEL else v for v in z]
+def sea_flatten(z):
+    """Coastal DEM: cells at/under SEA_LEVEL become exactly 0.0 m (they get the water material in Blender)."""
+    return [0.0 if v <= SEA_LEVEL else v for v in z]
+
+
+def grid_size(width, height, step=10.0, lo=64, hi=192):
+    """DEM grid (cols, rows): one cell per ~10 m, at least 64x64, at most 192 per side."""
+    f = lambda m: int(min(hi, max(lo, math.ceil(m / step) + 1)))
+    return f(width), f(height)
+
+
+def building_base(zs):
+    """Building ground level = lowest footprint-corner DEM (the foundation skirt hides the rest of the slope)."""
+    return min(zs)
+
+
+def clamp_height(h, src):
+    """Heights are locked to 3..120 m unless the user verified them by hand."""
+    return h if (h is None or src == "USER_VERIFIED") else max(HEIGHT_MIN, min(HEIGHT_MAX, float(h)))
+
+
+def tile_plan(bbox, zmax=17, max_tiles=4):
+    """Largest zoom <= zmax whose tile block covering bbox (w,s,e,n) is <= max_tiles per side -> (z, x0, y0, x1, y1)."""
+    w, s, e, n = bbox
+    for z in range(zmax, 5, -1):
+        x0, y1 = lonlat_to_tile(w, s, z)
+        x1, y0 = lonlat_to_tile(e, n, z)
+        if (x1 - x0 + 1) <= max_tiles and (y1 - y0 + 1) <= max_tiles:
+            break
+    return z, x0, y0, x1, y1
+
+
+def fetch_osm_tiles(bbox, zmax=17, max_tiles=4, log=None, progress=None):
+    """Raw OSM raster tiles (<= 16) for the basemap: -> (z, x0, y0, x1, y1, {(x, y): png_bytes}). Stitched by the plugin."""
+    z, x0, y0, x1, y1 = tile_plan(bbox, zmax, max_tiles)
+    tiles = {}
+    for x in range(x0, x1 + 1):
+        for y in range(y0, y1 + 1):
+            try:
+                tiles[(x, y)] = _http_fetch(OSM_TILE_URL.format(z=z, x=x, y=y), timeout=20, log=log, progress=progress)
+            except FetchError:
+                continue
+    if not tiles:
+        raise FetchError("no OSM basemap tiles could be downloaded")
+    return z, x0, y0, x1, y1, tiles
 
 
 def furniture_ok(in_walkable, in_asphalt, dist_building):

@@ -137,9 +137,38 @@ class V35LayerRuleTests(unittest.TestCase):
         self.assertEqual(order, sorted(order, key=lambda k: z[k]))
         self.assertEqual(z["bike"], z["sidewalk"])
 
-    def test_sea_cells_sink_to_minus_2_5(self):
-        out = fetchers.sea_depress([0.0, 0.15, 0.16, 3.0, -1.0])
-        self.assertEqual(out, [-2.5, -2.5, 0.16, 3.0, -2.5])
+    def test_sea_cells_are_flattened_to_zero(self):
+        out = fetchers.sea_flatten([0.0, 0.10, 0.11, 3.0, -1.0])
+        self.assertEqual(out, [0.0, 0.0, 0.11, 3.0, 0.0])
+
+    def test_dem_grid_is_at_least_64_and_about_10_m(self):
+        self.assertEqual(fetchers.grid_size(300, 200), (64, 64))
+        self.assertEqual(fetchers.grid_size(1000, 1000), (101, 101))
+        self.assertEqual(fetchers.grid_size(50000, 640), (192, 65))
+
+    def test_building_sits_on_lowest_corner_with_1_5_m_foundation(self):
+        self.assertEqual(fetchers.building_base([12.4, 9.8, 11.0, 15.2]), 9.8)
+        self.assertEqual(fetchers.FOUNDATION_SKIRT, 1.5)
+
+    def test_heights_are_clamped_unless_user_verified(self):
+        self.assertEqual(fetchers.clamp_height(400, "OSM_REAL"), 120.0)
+        self.assertEqual(fetchers.clamp_height(1.0, "URBAN_EST"), 3.0)
+        self.assertEqual(fetchers.clamp_height(400, "USER_VERIFIED"), 400)
+        self.assertIsNone(fetchers.clamp_height(None, "OSM_REAL"))
+        self.assertEqual(fetchers.decide_height(999, None, 1)[0], 120.0)
+        self.assertEqual(fetchers.decide_height(None, None, 3, manual_floors=1)[0], 3.0)
+        self.assertEqual(fetchers.decide_height(None, None, 1, dsm_height=250.0)[0], 120.0)
+
+    def test_tile_plan_covers_bbox_with_at_most_4x4_tiles(self):
+        z, x0, y0, x1, y1 = fetchers.tile_plan((27.132, 38.429, 27.140, 38.435))
+        self.assertLessEqual(x1 - x0 + 1, 4)
+        self.assertLessEqual(y1 - y0 + 1, 4)
+        self.assertGreaterEqual(z, 15)
+        l, b, r, t = fetchers.tile_bounds_merc(x0, y1, z)[0], fetchers.tile_bounds_merc(x0, y1, z)[1], 0, 0
+        r, t = fetchers.tile_bounds_merc(x1, y0, z)[2], fetchers.tile_bounds_merc(x1, y0, z)[3]
+        wm = fetchers.lonlat_to_utm  # noqa: F841 (sanity: module intact)
+        self.assertLess(l, r)
+        self.assertLess(b, t)
 
     def test_zebra_stripes_are_half_metre_pitch_one_and_symmetric(self):
         offs = fetchers.zebra_offsets(8.0)

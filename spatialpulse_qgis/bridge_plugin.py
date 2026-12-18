@@ -16,7 +16,7 @@ from qgis.core import (
     QgsRasterLayer, QgsRectangle, QgsTask, QgsVectorLayer,
 )
 from qgis.PyQt import sip
-from qgis.PyQt.QtCore import QSize, Qt, QTimer
+from qgis.PyQt.QtCore import QRect, QSize, Qt, QTimer
 from qgis.PyQt.QtGui import QColor, QIcon, QImage, QPainter
 from qgis.PyQt.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QLabel, QMessageBox, QSpinBox,
@@ -34,7 +34,6 @@ BRIDGE_JSON = os.path.join(tempfile.gettempdir(), "spatialpulse_bridge.json")
 BRIDGE_PNG = os.path.join(tempfile.gettempdir(), "spatialpulse_basemap.png")
 MAX_FEATURES_NO_PROMPT = 2000
 MAX_BASEMAP_PX = 1536
-MAX_GRID = 80
 AUTO_RESET_M = 5000.0
 _DEM_TYPES = tuple(getattr(Qgis.DataType, n) for n in ("Int16", "UInt16", "Int32", "UInt32", "Float32", "Float64")
                    if hasattr(Qgis.DataType, n))
@@ -179,7 +178,8 @@ def _unary(geoms):
 class FetchDialog(QDialog):
     ITEMS = (("buildings", "Binalar / Buildings (OSM)"), ("roads", "Yollar / Roads (OSM)"),
              ("trees", "Ağaçlar / Trees (OSM)"), ("parks", "Yeşil alanlar / Parks (OSM)"),
-             ("water", "Su / Water (OSM)"), ("dem", "Arazi / DEM (AWS Terrarium)"))
+             ("water", "Su / Water (OSM)"), ("dem", "Arazi / DEM (AWS Terrarium)"),
+             ("basemap", "Harita zemini / Basemap (OSM tiles)"))
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -274,9 +274,10 @@ def _singles(g):
 class _FetchTask(QgsTask):
     """Background download (stdlib only, no QGIS objects touched): Overpass + parse + Terrarium DEM GeoTIFF."""
 
-    def __init__(self, bbox, kinds, want_dem, need_roads, on_done):
+    def __init__(self, bbox, kinds, want_dem, need_roads, on_done, want_tiles=False):
         super().__init__("SpatialPulse: OSM + DEM", getattr(QgsTask, "Flag", QgsTask).CanCancel)
         self.bbox, self.kinds, self.want_dem, self.need_roads, self.on_done = bbox, kinds, want_dem, need_roads, on_done
+        self.want_tiles, self.tiles = want_tiles, None
         self.osm, self.roads_est, self.dem_pack, self.errors, self.cancelled = None, [], None, [], False
         self._n = 0
 
@@ -304,6 +305,11 @@ class _FetchTask(QgsTask):
                     self.dem_pack = fetchers.write_geotiff(path, ww, hh, rows, mb)
                 except fetchers.FetchError as exc:
                     self.errors.append("DEM download failed: %s" % exc)
+            if self.want_tiles:
+                try:
+                    self.tiles = fetchers.fetch_osm_tiles(self.bbox, progress=self._tick)
+                except fetchers.FetchError as exc:
+                    self.errors.append("Basemap download failed: %s" % exc)
             return True
         except _Cancelled:
             self.cancelled = True
@@ -332,6 +338,7 @@ class SpatialPulsePlugin:
         self._attr_sig = None
         self._task = None           # running _FetchTask (QgsTask)
         self.fetch_bbox = None      # (w, s, e, n) of the last successful fetch: exports are clipped to it
+        self.tiles = None           # OSM basemap tiles of the last fetch (z, x0, y0, x1, y1, {(x, y): png})
         self._clip = None           # QgsGeometry rect (UTM) active during one export
         self._geo = {}              # cross-layer zones of one export (asph/walk/med/park/bld_buf)
         self.reset_anchor()
@@ -625,7 +632,7 @@ class SpatialPulsePlugin:
             return False
         fetchers.NOTES.clear()
         need_roads = "buildings" in kinds and "roads" not in kinds and mode == 1  # road classes for the urban estimate
-        task = _FetchTask(bbox, kinds, "dem" in want, need_roads,
+        task = _FetchTask(bbox, kinds, "dem" in want, need_roads, want_tiles="basemap" in want, on_done=
                           lambda ok, t=None: self._fetch_done(self._task, ok, bbox, kinds, mode, floors))
         self._task = task
         self._msg("Downloading in background (see QGIS task manager) / Arka planda indiriliyor...")
@@ -640,6 +647,8 @@ class SpatialPulsePlugin:
             self._msg("Download cancelled - nothing was added. / İptal edildi.", Qgis.MessageLevel.Warning)
             return
         counts = {}
+        if task.tiles:
+            self.tiles = task.tiles  # (c) OpenStreetMap contributors; stitched at export time
         try:
             osm = task.osm
             if osm is not None:
@@ -860,19 +869,28 @@ class SpatialPulsePlugin:
         return keep
 
     def _emit(self, out, fid, poly, base_off, height, dem, ax, ay, skirt=None, **extra):
-        """One polygon -> feature dict. skirt: None (0), 'auto' (down to lowest DEM vertex + 0.5) or metres."""
+        """One polygon -> feature dict. skirt: None (0), 'auto', 'foundation' (min corner DEM, 1.5 m skirt) or metres.
+        extra follow=True: Blender drapes it on the terrain (per-vertex DEM + base_off); base_z is then only the offset."""
         rings = [r for r in (_ring(rp, ax, ay) for rp in poly) if len(r) >= 3]
         if not rings:
             return
         base_z, sk = 0.0, 0.0
-        if dem:
+        if dem and not extra.get("follow"):
             outer = poly[0]
-            step = max(1, len(outer) // 16)
-            zs = [z for z in (dem.z(p.x(), p.y()) for p in outer[::step]) if z is not None]
+            if skirt == "foundation":  # every corner of the footprint is sampled
+                zs = [z for z in (dem.z(p.x(), p.y()) for p in outer) if z is not None]
+            else:
+                step = max(1, len(outer) // 16)
+                zs = [z for z in (dem.z(p.x(), p.y()) for p in outer[::step]) if z is not None]
             if zs:
-                base_z = round(sum(zs) / len(zs), 2)
-                if skirt == "auto":
-                    sk = fetchers.skirt_for(zs, round(max(base_z - min(zs), 0.0) + 0.5, 2))  # coast: >= 1.5 m
+                if skirt == "foundation":
+                    base_z, sk = round(fetchers.building_base(zs), 2), fetchers.FOUNDATION_SKIRT
+                else:
+                    base_z = round(sum(zs) / len(zs), 2)
+                    if skirt == "auto":
+                        sk = fetchers.skirt_for(zs, round(max(base_z - min(zs), 0.0) + 0.5, 2))  # coast: >= 1.5 m
+        elif skirt == "foundation":
+            sk = fetchers.FOUNDATION_SKIRT
         if isinstance(skirt, float):
             sk = skirt
         d = {"id": fid, "height": height, "base_z": round(base_z + base_off, 2), "skirt_depth": sk, "rings": rings}
@@ -887,7 +905,7 @@ class SpatialPulsePlugin:
             if geom is None or geom.isNull() or geom.isEmpty():
                 return
         parts = [geom]
-        if tile and dem is not None:  # per-tile DEM level so long roads follow the terrain
+        if tile and dem is not None and not extra.get("follow"):  # per-tile DEM level so long roads follow the terrain
             bb = geom.boundingBox()
             nx, ny = int(bb.width() // TILE_M) + 1, int(bb.height() // TILE_M) + 1
             if 1 < nx * ny <= 600:
@@ -933,15 +951,15 @@ class SpatialPulsePlugin:
                 for p in pts:
                     vkeys.setdefault((round(p.x() * 2), round(p.y() * 2)), set()).add(n)
         asph = _unary(asphalt)
-        self._emit_geom(out, "asph", asph, fetchers.Z_OFF["asphalt"], 0.0, dem, ax, ay, True, skirt=0.4, kind="asphalt")
+        self._emit_geom(out, "asph", asph, fetchers.Z_OFF["asphalt"], 0.0, dem, ax, ay, True, skirt=0.4, kind="asphalt", follow=True)
         sw = _unary(side)
         if sw is not None and asph is not None:
             sw = sw.difference(asph)
-        self._emit_geom(out, "walk", sw, fetchers.Z_OFF["sidewalk"], 0.0, dem, ax, ay, True, skirt=0.4, kind="sidewalk")
+        self._emit_geom(out, "walk", sw, fetchers.Z_OFF["sidewalk"], 0.0, dem, ax, ay, True, skirt=0.4, kind="sidewalk", follow=True)
         bk = _unary(bike)
         if bk is not None and asph is not None:
             bk = bk.difference(asph)
-        self._emit_geom(out, "bike", bk, fetchers.Z_OFF["bike"], 0.0, dem, ax, ay, True, skirt=0.4, kind="bike")
+        self._emit_geom(out, "bike", bk, fetchers.Z_OFF["bike"], 0.0, dem, ax, ay, True, skirt=0.4, kind="bike", follow=True)
         self._geo.update(asph=asph, walk=_unary([g for g in (sw, bk) if g is not None]))
         medians = []
 
@@ -983,7 +1001,7 @@ class SpatialPulsePlugin:
                         continue
                     for k, cut in stripes:
                         self._emit_geom(out, "zeb%d_%d_%d" % (n, zebra, k), cut, fetchers.Z_OFF["marking"], 0.0, dem, ax, ay,
-                                        False, skirt=0.02, kind="crosswalk")
+                                        False, skirt=0.02, kind="crosswalk", follow=True)
                     zblocks.setdefault(n, []).append(span)
                     zebra += 1
             if major and width >= 11.0 and not ow and L > 30.0:  # median, cut open at junctions
@@ -994,7 +1012,7 @@ class SpatialPulsePlugin:
                     if cuts is not None:
                         med = med.difference(cuts)
                     medians.append(med)
-                    self._emit_geom(out, "med%d" % n, med, fetchers.Z_OFF["median"], 0.0, dem, ax, ay, False, skirt=0.4, kind="median")
+                    self._emit_geom(out, "med%d" % n, med, fetchers.Z_OFF["median"], 0.0, dem, ax, ay, False, skirt=0.4, kind="median", follow=True)
                 except Exception:
                     pass
             elif major and width >= 5.5 and not ow and L > 10.0:  # dashed centre line
@@ -1010,7 +1028,7 @@ class SpatialPulsePlugin:
                         ln = math.hypot(dx, dy) or 1.0
                         self._emit(out, "dash%d_%d" % (n, dashes),
                                    _rect_poly((a.x() + b.x()) / 2, (a.y() + b.y()) / 2, dx / ln, dy / ln, 1.5, 0.075),
-                                   fetchers.Z_OFF["marking"], 0.0, dem, ax, ay, skirt=0.02, kind="marking")
+                                   fetchers.Z_OFF["marking"], 0.0, dem, ax, ay, skirt=0.02, kind="marking", follow=True)
                         dashes += 1
                     d += 9.0
             if major and width >= 5.5 and L > 16.0:
@@ -1023,7 +1041,7 @@ class SpatialPulsePlugin:
                     p = QgsPointXY(c.x() - dy / ln * off, c.y() + dx / ln * off)
                     if not near_j(p, width / 2.0 + 5.0) and self._zone_ok(QgsGeometry.fromPointXY(p), sw, asph):
                         z = dem.z(p.x(), p.y()) if dem else None
-                        lamps.append([round(p.x() - ax, 3), round(p.y() - ay, 3), round(z if z is not None else 0.0, 2),
+                        lamps.append([round(p.x() - ax, 3), round(p.y() - ay, 3), round((z if z is not None else 0.0) + fetchers.Z_OFF["sidewalk"], 2),
                                       round(math.atan2(c.y() - p.y(), c.x() - p.x()), 3)])  # arm faces the road
                     d += LAMP_STEP
                     side_sign = -side_sign
@@ -1056,8 +1074,8 @@ class SpatialPulsePlugin:
         self._geo["park"] = park
         inner = park.buffer(-0.35, 4)
         curb = park.difference(inner) if inner is not None and not inner.isEmpty() else None
-        self._emit_geom(out, "park", park, fetchers.Z_OFF["park"], 0.0, dem, ax, ay, True, skirt=0.4, kind="park")
-        self._emit_geom(out, "curb", curb, fetchers.Z_OFF["curb"], 0.0, dem, ax, ay, True, skirt=0.4, kind="curb")
+        self._emit_geom(out, "park", park, fetchers.Z_OFF["park"], 0.0, dem, ax, ay, True, skirt=0.4, kind="park", follow=True)
+        self._emit_geom(out, "curb", curb, fetchers.Z_OFF["curb"], 0.0, dem, ax, ay, True, skirt=0.4, kind="curb", follow=True)
 
     def _layer_features(self, prep, dem, ax, ay):
         cat, fmap, out = prep["category"], prep["fmap"], []
@@ -1079,7 +1097,8 @@ class SpatialPulsePlugin:
                         if not self._zone_ok(QgsGeometry.fromPointXY(p), None, self._geo.get("asph")):
                             continue
                         z = dem.z(p.x(), p.y()) if dem else None
-                        plist.append([round(p.x() - ax, 3), round(p.y() - ay, 3), round(z if z is not None else 0.0, 2)])
+                        plist.append([round(p.x() - ax, 3), round(p.y() - ay, 3),
+                                      round((z if z is not None else 0.0) + fetchers.Z_OFF["sidewalk"], 2)])
                     if plist:
                         out.append({"id": str(f.id()), "height": 0.0, "base_z": 0.0, "skirt_depth": 0.0,
                                     "rings": [], "points": plist, "species": "cypress" if cyp else "broadleaf"})
@@ -1098,7 +1117,8 @@ class SpatialPulsePlugin:
                              "roof_height": self._num(f, fmap, ("roof_height",)),
                              "material": _str(f, fmap, "material"), "name": _str(f, fmap, "name"),
                              "is_part": self._is_part(f, fmap), "roof_on_top": on_top}
-                    base_off, height, skirt = 0.03, h, "auto"  # anti z-fighting offset (on true DEM level)
+                    h = fetchers.clamp_height(h, hs)
+                    base_off, height, skirt = 0.03, h, "foundation"  # anti z-fighting offset (on true DEM level)
                 elif cat == "water":
                     extra, base_off, height, skirt = {}, 0.05, 0.05, None
                 else:
@@ -1170,7 +1190,7 @@ class SpatialPulsePlugin:
         # terrain over the cumulative extent
         terrain = None
         if dem and gext.width() > 0 and gext.height() > 0:
-            cols = rows = MAX_GRID
+            cols, rows = fetchers.grid_size(gext.width(), gext.height())  # ~10 m cells, >= 64x64
             grid = [[dem.z(gext.xMinimum() + gext.width() * i / (cols - 1),
                            gext.yMinimum() + gext.height() * j / (rows - 1))
                      for i in range(cols)] for j in range(rows)]
@@ -1210,6 +1230,8 @@ class SpatialPulsePlugin:
     def _render_basemap(self, extent, utm):
         layers = [l for l in self.iface.mapCanvas().layers() if l.id() not in self.sent_ids]
         w, h = extent.width(), extent.height()
+        if (not layers) and self.tiles and w > 0 and h > 0:
+            return self._render_tiles(extent, utm)
         if not layers or w <= 0 or h <= 0:
             return False
         scale = MAX_BASEMAP_PX / max(w, h)
@@ -1229,6 +1251,41 @@ class SpatialPulsePlugin:
             job.waitForFinished()
         finally:
             painter.end()
+        tmp = BRIDGE_PNG + ".tmp"
+        if not img.save(tmp, "PNG"):
+            return False
+        _replace_retry(tmp, BRIDGE_PNG)
+        return True
+
+    def _render_tiles(self, extent, utm):
+        """Stitch the downloaded OSM tiles and crop them to the exported extent (UV-mapped on the terrain)."""
+        z, x0, y0, x1, y1, data = self.tiles
+        left, top = fetchers.tile_bounds_merc(x0, y0, z)[0], fetchers.tile_bounds_merc(x0, y0, z)[3]
+        right, bottom = fetchers.tile_bounds_merc(x1, y1, z)[2], fetchers.tile_bounds_merc(x1, y1, z)[1]
+        W, H = (x1 - x0 + 1) * 256, (y1 - y0 + 1) * 256
+        mosaic = QImage(W, H, QImage.Format.Format_ARGB32)
+        mosaic.fill(QColor(235, 235, 232))
+        pnt = QPainter(mosaic)
+        try:
+            for (x, y), raw in data.items():
+                tile = QImage.fromData(raw)
+                if not tile.isNull():
+                    pnt.drawImage((x - x0) * 256, (y - y0) * 256, tile)
+        finally:
+            pnt.end()
+        mb = QgsCoordinateTransform(utm, QgsCoordinateReferenceSystem("EPSG:3857"),
+                                    QgsProject.instance()).transformBoundingBox(extent)
+        px = lambda mx: (mx - left) / (right - left) * W
+        py = lambda my: (top - my) / (top - bottom) * H
+        rect = QRect(int(max(0, px(mb.xMinimum()))), int(max(0, py(mb.yMaximum()))),
+                     int(min(W, px(mb.xMaximum())) - max(0, px(mb.xMinimum()))),
+                     int(min(H, py(mb.yMinimum())) - max(0, py(mb.yMaximum()))))
+        if rect.width() < 8 or rect.height() < 8:
+            return False
+        img = mosaic.copy(rect)
+        if max(img.width(), img.height()) > MAX_BASEMAP_PX:
+            img = img.scaled(MAX_BASEMAP_PX, MAX_BASEMAP_PX, Qt.AspectRatioMode.KeepAspectRatio,
+                             Qt.TransformationMode.SmoothTransformation)
         tmp = BRIDGE_PNG + ".tmp"
         if not img.save(tmp, "PNG"):
             return False
